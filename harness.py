@@ -726,12 +726,13 @@ class Orchestrator:
                     )
                     break
 
-                # Blocking second pass for weak/empty validation_rules before running the node
+                # Blocking second pass for weak/empty validation_rules before running an execution node
                 if (
                     review_rules
                     and plan_root is not None
                     and active_node is not None
                     and active_node.id not in reviewed_rule_nodes
+                    and not (use_plan and steps == 0 and active_node.id == "root" and not active_node.children)
                 ):
                     rules_to_review = list(active_node.validation_rules)
                     reject_reason = ""
