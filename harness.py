@@ -20,6 +20,8 @@ from pathlib import Path
 import time
 from typing import Any, Callable, Protocol, runtime_checkable
 
+from plan_tree import PlanMigrator, PlanNode, VALID_STATUSES
+
 
 LOG_VERSION = 1
 
@@ -319,6 +321,13 @@ class TokenCounter:
         self.compactions += 1
         return summary_entry["summary"]
 
+    def compact_plan(self, plan_root: PlanNode) -> list[str]:
+        """Collapse completed branches (all children done) into single summary lines."""
+        collapsed = plan_root.compact_completed_branches()
+        if collapsed:
+            self.compactions += 1
+        return collapsed
+
 
 def top_sort(plugins: list[Plugin]) -> list[Plugin]:
     """Order plugins using Kahn's algorithm based on `requires` -> `provides`.
@@ -457,9 +466,16 @@ class Orchestrator:
         self.circuit_breaker = CircuitBreaker(failure_threshold=circuit_threshold)
         self.token_counter = TokenCounter(max_chars=max_chars)
 
-    def _build_context(self, task: str, report: str, step: int) -> dict[str, Any]:
+    def _build_context(
+        self,
+        task: str,
+        report: str,
+        step: int,
+        plan_root: PlanNode | None = None,
+        active_node: PlanNode | None = None,
+    ) -> dict[str, Any]:
         ctx = self.harness.ctx
-        return {
+        payload: dict[str, Any] = {
             "task": task,
             "step": step,
             "max_steps": self.max_steps,
@@ -468,8 +484,28 @@ class Orchestrator:
             "allow": list(ctx.allowlist),
             "report": report,
             "hints": list(ctx.hints),
-            "history": list(ctx.history),
+            "history": list(ctx.history[-1:]) if plan_root is not None else list(ctx.history),
         }
+        if plan_root is not None:
+            payload["plan"] = plan_root.build_context_view(active_node.id if active_node else None)
+        return payload
+
+    @staticmethod
+    def _log_plan_event(ctx: Context, plan_event: str, event_title: str, detail: str = "", **extra: Any) -> None:
+        data = {"plan_event": plan_event, **extra}
+        ctx.logger.log("task", "plan_event", event_title, detail, data=data)
+
+    @staticmethod
+    def _promote_done_ancestors(plan_root: PlanNode, node_id: str, ctx: Context) -> None:
+        chain = plan_root.path_to(node_id) or []
+        for ancestor in reversed(chain[:-1]):
+            if ancestor.all_children_done() and ancestor.status != "done":
+                old = ancestor.status
+                ancestor.set_status("done")
+                Orchestrator._log_plan_event(
+                    ctx, "status", f"{ancestor.id} -> done", ancestor.title,
+                    node_id=ancestor.id, **{"from": old, "to": "done"},
+                )
 
     def run(
         self,
@@ -478,17 +514,55 @@ class Orchestrator:
         plugins: list[Plugin] | None = None,
         validate_path: str | None = None,
         validate_profile: str = "general",
+        plan_root: PlanNode | None = None,
+        use_plan: bool = False,
+        resume_from: str | Path | None = None,
     ) -> dict[str, Any]:
         ctx = self.harness.ctx
         status = "running"
         steps = 0
         report = ""
 
+        if resume_from is not None:
+            restored_root, _, flat_steps = PlanMigrator.from_jsonl(resume_from)
+            if restored_root is not None:
+                plan_root = restored_root
+            elif flat_steps:
+                ctx.history.extend(
+                    {"step": i + 1, "tool": s.get("title", "step"), "ok": True, "report": s.get("detail", "")}
+                    for i, s in enumerate(flat_steps)
+                )
+
+        if use_plan and plan_root is None:
+            plan_root = PlanNode(id="root", title=task, description=task, status="in_progress")
+            self._log_plan_event(ctx, "create_root", f"Корінь плану: {task}", node=plan_root.to_dict())
+
         self.harness.load_plugins(plugins_dir=plugins_dir, plugins=plugins)
         ctx.logger.log("task", "turn_start", "Хід відкрито", task)
 
         try:
             while status == "running":
+                active_node: PlanNode | None = None
+                if plan_root is not None:
+                    active_node = plan_root.find_active()
+                    if active_node is None:
+                        if plan_root.status != "done":
+                            old = plan_root.status
+                            plan_root.set_status("done")
+                            self._log_plan_event(
+                                ctx, "status", "root -> done", plan_root.title,
+                                node_id="root", **{"from": old, "to": "done"},
+                            )
+                        status = "done"
+                        ctx.logger.log("task", "turn_end", "Хід завершено", "Усі вузли плану виконано.")
+                        break
+                    if active_node.status == "pending":
+                        active_node.set_status("in_progress")
+                        self._log_plan_event(
+                            ctx, "status", f"{active_node.id} -> in_progress", active_node.title,
+                            node_id=active_node.id, **{"from": "pending", "to": "in_progress"},
+                        )
+
                 if steps >= self.max_steps:
                     status = "budget"
                     ctx.metrics.inc("budget_exhausted")
@@ -500,7 +574,7 @@ class Orchestrator:
                     )
                     break
 
-                payload = self._build_context(task, report, steps)
+                payload = self._build_context(task, report, steps, plan_root=plan_root, active_node=active_node)
                 chars = self.token_counter.count(payload)
                 ctx.logger.log(
                     "system",
@@ -510,9 +584,12 @@ class Orchestrator:
                 )
                 if self.token_counter.needs_compaction():
                     compacted = self.token_counter.compact(ctx)
+                    if plan_root is not None:
+                        for bid in self.token_counter.compact_plan(plan_root):
+                            self._log_plan_event(ctx, "compact_branch", f"Згорнуто гілку {bid}", node_id=bid)
                     ctx.metrics.inc("compactions")
                     ctx.logger.log("system", "compact", "Компактація контексту", compacted)
-                    payload = self._build_context(task, report, steps)
+                    payload = self._build_context(task, report, steps, plan_root=plan_root, active_node=active_node)
 
                 try:
                     decision = self.model_adapter(payload)
@@ -537,7 +614,54 @@ class Orchestrator:
                     ctx.logger.log("task", "thinking", "Роздуми", str(decision["thinking"]))
                 action = decision.get("action")
 
+                if action == "plan" and plan_root is not None:
+                    children_dicts = decision.get("children") or []
+                    for ch_d in children_dicts:
+                        plan_root.add_child(PlanNode.from_dict(ch_d))
+                    self._log_plan_event(
+                        ctx, "add_children", f"Додано підзадач: {len(children_dicts)}",
+                        parent_id=plan_root.id, children=children_dicts,
+                    )
+                    continue
+
+                if action == "add_children" and plan_root is not None and active_node is not None:
+                    children_dicts = decision.get("children") or []
+                    for ch_d in children_dicts:
+                        active_node.add_child(PlanNode.from_dict(ch_d))
+                    self._log_plan_event(
+                        ctx, "add_children", f"Декомпозиція {active_node.id}",
+                        parent_id=active_node.id, children=children_dicts,
+                    )
+                    continue
+
+                if action == "rewrite" and plan_root is not None and active_node is not None:
+                    if "title" in decision:
+                        active_node.title = str(decision["title"])
+                    if "description" in decision:
+                        active_node.description = str(decision["description"])
+                    if "children" in decision:
+                        active_node.children = [PlanNode.from_dict(c) for c in decision["children"]]
+                    active_node.set_status("in_progress")
+                    self._log_plan_event(
+                        ctx, "rewrite", f"Переписано {active_node.id}", active_node.title,
+                        node_id=active_node.id, title=active_node.title,
+                        description=active_node.description,
+                        children=[c.to_dict() for c in active_node.children],
+                        to="in_progress",
+                    )
+                    continue
+
                 if action == "done":
+                    if plan_root is not None and active_node is not None:
+                        old = active_node.status
+                        active_node.set_status("done")
+                        self._log_plan_event(
+                            ctx, "status", f"{active_node.id} -> done", active_node.title,
+                            node_id=active_node.id, **{"from": old, "to": "done"},
+                        )
+                        self._promote_done_ancestors(plan_root, active_node.id, ctx)
+                        if plan_root.find_active() is not None:
+                            continue
                     status = "done"
                     ctx.logger.log(
                         "task",
@@ -597,6 +721,13 @@ class Orchestrator:
                     self.circuit_breaker.record_failure(tool_name)
                     ctx.logger.log("system", "tool_error", tool_name, report)
                     ctx.history.append({"step": steps, "tool": tool_name, "ok": False, "report": report})
+                    if plan_root is not None and active_node is not None:
+                        old = active_node.status
+                        active_node.set_status("failed")
+                        self._log_plan_event(
+                            ctx, "status", f"{active_node.id} -> failed", report,
+                            node_id=active_node.id, **{"from": old, "to": "failed"}, error=report,
+                        )
                     continue
 
                 ctx.metrics.inc("tool_calls")
@@ -607,6 +738,7 @@ class Orchestrator:
                 if ctx.logger.events:
                     ctx.logger.events[-1].setdefault("data", {})["elapsed_s"] = elapsed_s
 
+                step_ok = bool(outcome["ok"])
                 if outcome["ok"]:
                     report = str(outcome["result"])
                     self.circuit_breaker.record_success(tool_name)
@@ -635,6 +767,7 @@ class Orchestrator:
                     if check_res["ok"]:
                         details = check_res["result"]
                         report = details["summary"]
+                        step_ok = step_ok and bool(details["ok"])
                         ctx.metrics.inc("checks_passed" if details["ok"] else "checks_failed")
                         ctx.logger.log(
                             "task",
@@ -644,7 +777,27 @@ class Orchestrator:
                         )
                     else:
                         report = check_res["error"]
+                        step_ok = False
                         ctx.metrics.inc("checks_failed")
+
+                if plan_root is not None and active_node is not None:
+                    old = active_node.status
+                    if step_ok:
+                        active_node.set_status("done")
+                        self._log_plan_event(
+                            ctx, "status", f"{active_node.id} -> done", active_node.title,
+                            node_id=active_node.id, **{"from": old, "to": "done"},
+                        )
+                        self._promote_done_ancestors(plan_root, active_node.id, ctx)
+                        collapsed = self.token_counter.compact_plan(plan_root)
+                        for bid in collapsed:
+                            self._log_plan_event(ctx, "compact_branch", f"Згорнуто гілку {bid}", node_id=bid)
+                    else:
+                        active_node.set_status("failed")
+                        self._log_plan_event(
+                            ctx, "status", f"{active_node.id} -> failed", report,
+                            node_id=active_node.id, **{"from": old, "to": "failed"}, error=report,
+                        )
         finally:
             self.harness.teardown()
 
@@ -657,5 +810,6 @@ class Orchestrator:
             "hints": list(ctx.hints),
             "compactions": self.token_counter.compactions,
             "metrics": ctx.metrics.snapshot(),
+            "plan": plan_root.to_dict() if plan_root else None,
             "events": list(ctx.logger.events),
         }

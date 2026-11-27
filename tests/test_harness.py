@@ -479,5 +479,173 @@ class TestTokenEconomy(unittest.TestCase):
         self.assertEqual(match_slash_commands("hello"), [])
 
 
+class TestPlanTreeStage1(unittest.TestCase):
+    def test_plan_node_context_view_only_includes_path_and_siblings(self) -> None:
+        from plan_tree import PlanNode
+
+        root = PlanNode(id="root", title="Зібрати сайт", description="Головна задача", status="in_progress")
+        b1 = root.add_child(PlanNode(id="1", title="Верстка", status="done"))
+        b1.add_child(PlanNode(id="1.1", title="Хедер", description="секретний опис 1.1", status="done"))
+        b2 = root.add_child(PlanNode(id="2", title="Логіка", status="in_progress"))
+        b2.add_child(PlanNode(id="2.1", title="Стан", description="секретний опис 2.1", status="done"))
+        b2.add_child(PlanNode(id="2.2", title="Валідація", description="перевірити форму", status="in_progress"))
+        root.add_child(PlanNode(id="3", title="Деплой", description="опис деплою", status="pending"))
+
+        view = root.build_context_view()
+        self.assertEqual(view["current"]["id"], "2.2")
+        self.assertEqual([n["id"] for n in view["path"]], ["root", "2", "2.2"])
+        self.assertEqual(view["siblings"], [{"id": "2.1", "title": "Стан", "status": "done"}])
+
+        # Unrelated branches' descriptions must not leak into context view
+        serialized = json.dumps(view, ensure_ascii=False)
+        self.assertNotIn("секретний опис 1.1", serialized)
+        self.assertNotIn("опис деплою", serialized)
+
+        # Round-trip serialization
+        restored = PlanNode.from_dict(root.to_dict())
+        self.assertEqual(restored.to_dict(), root.to_dict())
+
+    def test_10_node_plan_with_3_failures_resume_and_bounded_context(self) -> None:
+        from plan_tree import PlanMigrator, PlanNode
+
+        # Build a 10-node plan tree: 3 branches, 3 failures that get rewritten, plus branch compaction
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "plan.jsonl"
+            ctx = Context(workdir=Path(tmp), mcp_servers={}, logger=JsonlLogger(log_path))
+            harness = Harness(ctx=ctx)
+
+            per_step_chars: list[int] = []
+            fail_once = {"n2": True, "n5": True, "n8": True}
+
+            def ten_node_adapter(payload: dict) -> dict:
+                per_step_chars.append(len(json.dumps(payload, ensure_ascii=False)))
+                plan = payload["plan"]
+                cur = plan["current"]
+                if cur["id"] == "root" and payload["step"] == 0:
+                    return {
+                        "action": "plan",
+                        "children": [
+                            {
+                                "id": "b1",
+                                "title": "Гілка 1",
+                                "description": "Перша велика гілка " * 8,
+                                "children": [
+                                    {"id": "n1", "title": "Крок 1", "description": "опис " * 12},
+                                    {"id": "n2", "title": "Крок 2", "description": "опис " * 12},
+                                    {"id": "n3", "title": "Крок 3", "description": "опис " * 12},
+                                ],
+                            },
+                            {
+                                "id": "b2",
+                                "title": "Гілка 2",
+                                "description": "Друга велика гілка " * 8,
+                                "children": [
+                                    {"id": "n4", "title": "Крок 4", "description": "опис " * 12},
+                                    {"id": "n5", "title": "Крок 5", "description": "опис " * 12},
+                                    {"id": "n6", "title": "Крок 6", "description": "опис " * 12},
+                                ],
+                            },
+                            {
+                                "id": "b3",
+                                "title": "Гілка 3",
+                                "description": "Третя велика гілка " * 8,
+                                "children": [
+                                    {"id": "n7", "title": "Крок 7", "description": "опис " * 12},
+                                    {"id": "n8", "title": "Крок 8", "description": "опис " * 12},
+                                    {"id": "n9", "title": "Крок 9", "description": "опис " * 12},
+                                ],
+                            },
+                        ],
+                    }
+
+                nid = cur["id"]
+                if cur["status"] == "failed":
+                    return {
+                        "action": "rewrite",
+                        "title": f"{cur['title']} (виправлено)",
+                        "description": "виправлена підзадача",
+                    }
+                if nid in fail_once and fail_once[nid]:
+                    fail_once[nid] = False
+                    # Trigger tool_error by reading missing file
+                    return {"action": "tool_call", "tool": "read", "args": {"path": f"missing_{nid}.txt"}}
+
+                return {
+                    "action": "tool_call",
+                    "tool": "write",
+                    "args": {"path": f"{nid}.txt", "content": f"done {nid}"},
+                }
+
+            orch = Orchestrator(harness, ten_node_adapter, max_steps=25, max_chars=2000)
+            res = orch.run("Велика задача з 10 вузлів", plugins_dir=PLUGINS_DIR, use_plan=True)
+
+            self.assertEqual(res["status"], "done")
+            self.assertIsNotNone(res["plan"])
+            # 1) PlanMigrator reconstructs the exact same tree from JSONL
+            restored_root, active, _ = PlanMigrator.from_jsonl(log_path)
+            self.assertIsNotNone(restored_root)
+            self.assertIsNone(active)
+            self.assertEqual(restored_root.to_dict(), res["plan"])
+
+            # 2) Completed branches were compacted
+            self.assertGreaterEqual(res["compactions"], 1)
+
+            # 3) Context at step 10 does not exceed context at step 3
+            self.assertGreaterEqual(len(per_step_chars), 10)
+            self.assertLessEqual(per_step_chars[9], per_step_chars[2])
+
+    def test_plan_migrator_backward_compat_and_midrun_resume(self) -> None:
+        from plan_tree import PlanMigrator
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Legacy flat log without plan_event
+            flat_log = Path(tmp) / "legacy.jsonl"
+            logger = JsonlLogger(flat_log)
+            logger.log("task", "tool_call", "write", "{}")
+            logger.log("task", "turn_end", "done", "ok")
+            root, active, flat = PlanMigrator.from_jsonl(flat_log)
+            self.assertIsNone(root)
+            self.assertIsNone(active)
+            self.assertEqual(len(flat), 2)
+
+            # Mid-run crash log with failed node -> resume continues from that node
+            crash_log = Path(tmp) / "crash.jsonl"
+            ctx1 = Context(workdir=Path(tmp), mcp_servers={}, logger=JsonlLogger(crash_log))
+            h1 = Harness(ctx=ctx1)
+
+            def crash_adapter(payload: dict) -> dict:
+                if payload["step"] == 0:
+                    return {
+                        "action": "plan",
+                        "children": [
+                            {"id": "n1", "title": "Перший", "description": "ok"},
+                            {"id": "n2", "title": "Другий", "description": "fail"},
+                        ],
+                    }
+                if payload["plan"]["current"]["id"] == "n1":
+                    return {"action": "tool_call", "tool": "write", "args": {"path": "n1.txt", "content": "1"}}
+                return {"action": "tool_call", "tool": "read", "args": {"path": "missing.txt"}}
+
+            Orchestrator(h1, crash_adapter, max_steps=3).run("Crash test", plugins_dir=PLUGINS_DIR, use_plan=True)
+
+            _, mid_active, _ = PlanMigrator.from_jsonl(crash_log)
+            self.assertIsNotNone(mid_active)
+            self.assertEqual(mid_active.id, "n2")
+            self.assertEqual(mid_active.status, "failed")
+
+            # Resume from crash_log and finish n2
+            ctx2 = Context(workdir=Path(tmp), mcp_servers={})
+            h2 = Harness(ctx=ctx2)
+
+            def resume_adapter(payload: dict) -> dict:
+                self.assertEqual(payload["plan"]["current"]["id"], "n2")
+                return {"action": "tool_call", "tool": "write", "args": {"path": "n2.txt", "content": "2"}}
+
+            res2 = Orchestrator(h2, resume_adapter, max_steps=4).run(
+                "Crash test", plugins_dir=PLUGINS_DIR, resume_from=crash_log
+            )
+            self.assertEqual(res2["status"], "done")
+
+
 if __name__ == "__main__":
     unittest.main()
