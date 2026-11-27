@@ -176,6 +176,8 @@ class OpenAICompatibleAdapter:
             self.reset_turn(str(ctx.get("task", "")))
             if ctx.get("plan"):
                 self._messages[1]["content"] += "\n\n[План]\n" + json.dumps(ctx["plan"], ensure_ascii=False)
+            elif ctx.get("expected_selectors"):
+                self._messages[1]["content"] += "\n[Очікувані селектори]: " + ", ".join(ctx["expected_selectors"])
         elif self._last_tool_call_id is not None:
             report = str(ctx.get("report", ""))
             short_summary = report.splitlines()[0][:120] if report else "ok"

@@ -189,10 +189,12 @@ def safe_execute(
 
 
 class StallDetector:
-    """Detects repeated identical tool calls.
+    """Two-stage detector for repeated identical tool calls.
 
-    Waits for two identical calls in a row; on the third identical call,
-    appends a hint into `ctx.hints` and signals a stall.
+    Stage 1 ('warn'): on the 2nd/3rd consecutive identical call, blocks execution,
+    injects a concrete hint (including missing validation targets) into `ctx.hints`,
+    and resets streak to give the model one chance to pivot (e.g. to `edit`).
+    Stage 2 ('stall'): if the model still repeats the warned call, signals hard stall.
     """
 
     def __init__(self, threshold: int = 3) -> None:
@@ -201,14 +203,29 @@ class StallDetector:
         self.threshold = threshold
         self._last_key: str | None = None
         self._streak: int = 0
+        self._warned_key: str | None = None
+
+    def reset(self) -> None:
+        self._last_key = None
+        self._streak = 0
+        self._warned_key = None
 
     @staticmethod
     def make_key(tool_name: str, args: dict[str, Any]) -> str:
         return f"{tool_name}:{json.dumps(args, sort_keys=True, ensure_ascii=False)}"
 
-    def record(self, tool_name: str, args: dict[str, Any], ctx: Context) -> bool:
-        """Record a call. Returns True if stall threshold is reached."""
+    def record(
+        self,
+        tool_name: str,
+        args: dict[str, Any],
+        ctx: Context,
+        missing_targets: list[str] | None = None,
+    ) -> str:
+        """Record a call. Returns 'ok', 'warn', or 'stall'."""
         key = self.make_key(tool_name, args)
+        if self._warned_key == key:
+            return "stall"
+
         if key == self._last_key:
             self._streak += 1
         else:
@@ -216,14 +233,21 @@ class StallDetector:
             self._streak = 1
 
         if self._streak >= self.threshold:
+            targets_note = (
+                f" Очікувані/відсутні селектори: {', '.join(missing_targets)}."
+                if missing_targets
+                else ""
+            )
             hint = (
-                f"Підказка (stall detector): виклик `{tool_name}` з тими самими "
-                f"аргументами повторено {self._streak} рази поспіль. Зміни підхід або заверши хід."
+                f"Підказка (stall detector): виклик `{tool_name}` повторено {self._streak} рази поспіль. "
+                f"Використай `edit` або зміни аргументи.{targets_note}"
             )
             if hint not in ctx.hints:
                 ctx.hints.append(hint)
-            return True
-        return False
+            self._warned_key = key
+            self._streak = 0
+            return "warn"
+        return "ok"
 
 
 class DuplicateDetector:
@@ -508,7 +532,13 @@ class Orchestrator:
             "history": list(ctx.history[-1:]) if plan_root is not None else list(ctx.history),
         }
         if plan_root is not None:
-            payload["plan"] = plan_root.build_context_view(active_node.id if active_node else None)
+            plan_view = plan_root.build_context_view(active_node.id if active_node else None)
+            if active_node is not None and active_node.validation_rules:
+                expected = [str(r.get("target")) for r in active_node.validation_rules if r.get("target")]
+                if plan_view.get("current") is not None:
+                    plan_view["current"]["expected_selectors"] = expected
+                payload["expected_selectors"] = expected
+            payload["plan"] = plan_view
         return payload
 
     @staticmethod
@@ -599,6 +629,68 @@ class Orchestrator:
                         f"Ліміт кроків моделі: {self.max_steps}.",
                     )
                     break
+
+                # Blocking second pass for weak/empty validation_rules before running the node
+                if (
+                    review_rules
+                    and plan_root is not None
+                    and active_node is not None
+                    and active_node.id not in reviewed_rule_nodes
+                ):
+                    rules_to_review = list(active_node.validation_rules)
+                    reject_reason = ""
+                    if not rules_to_review:
+                        reject_reason = "WeakValidationRulesError: порожній список validation_rules"
+                    else:
+                        review_payload = {
+                            "action_request": "review_validation_rules",
+                            "question": "Чи цей список правил щось відсікає від невалідного HTML?",
+                            "node": {"id": active_node.id, "title": active_node.title},
+                            "validation_rules": rules_to_review,
+                        }
+                        review_res = self.model_adapter(review_payload)
+                        if review_res.get("accept", True) is False or review_res.get("reject_weak") is True:
+                            reject_reason = f"WeakValidationRulesError: {review_res.get('reason') or 'правила відхилено'}"
+
+                    if reject_reason:
+                        ctx.metrics.inc("rules_rejected", max(1, len(rules_to_review)))
+                        report = reject_reason
+                        ctx.logger.log(
+                            "system",
+                            "validation_rule_event",
+                            "WeakValidationRulesError",
+                            reject_reason,
+                            data={"rule": rules_to_review or None, "passed": False, "detail": reject_reason, "tag": "weak_rules"},
+                        )
+                        old = active_node.status
+                        active_node.set_status("failed")
+                        self._log_plan_event(
+                            ctx, "status", f"{active_node.id} -> failed (weak_rules)", reject_reason,
+                            node_id=active_node.id, **{"from": old, "to": "failed"}, tag="weak_rules", error=reject_reason,
+                        )
+                        # Give model a chance to rewrite the node with stronger validation_rules
+                        steps += 1
+                        ctx.metrics.inc("steps")
+                        rw_payload = self._build_context(task, report, steps, plan_root=plan_root, active_node=active_node)
+                        rw_decision = self.model_adapter(rw_payload)
+                        if rw_decision.get("action") == "rewrite":
+                            if "title" in rw_decision:
+                                active_node.title = str(rw_decision["title"])
+                            if "description" in rw_decision:
+                                active_node.description = str(rw_decision["description"])
+                            if "validation_rules" in rw_decision:
+                                from plan_tree import ValidationRule
+                                active_node.validation_rules = [ValidationRule.from_dict(r).to_dict() for r in rw_decision["validation_rules"]]
+                            active_node.set_status("in_progress")
+                            self._log_plan_event(
+                                ctx, "rewrite", f"Переписано {active_node.id}", active_node.title,
+                                node_id=active_node.id, title=active_node.title,
+                                validation_rules=active_node.validation_rules, to="in_progress",
+                            )
+                            continue
+                        status = "error" if rw_decision.get("action") == "done" else status
+                        break
+                    reviewed_rule_nodes.add(active_node.id)
 
                 payload = self._build_context(task, report, steps, plan_root=plan_root, active_node=active_node)
                 chars = self.token_counter.count(payload)
@@ -718,8 +810,19 @@ class Orchestrator:
                     )
                     break
 
-                if self.stall_detector.record(tool_name, tool_args, ctx):
-                    status = "stall"
+                missing_targets = (
+                    [str(r.get("target")) for r in active_node.validation_rules if r.get("target")]
+                    if (active_node is not None and active_node.validation_rules)
+                    else None
+                )
+                stall_state = self.stall_detector.record(tool_name, tool_args, ctx, missing_targets=missing_targets)
+                if stall_state == "warn":
+                    hint = ctx.hints[-1] if ctx.hints else "Повторний виклик заблоковано."
+                    report = hint
+                    ctx.logger.log("system", "stall_warn", "STALL_WARNING", hint)
+                    ctx.history.append({"step": steps, "tool": tool_name, "ok": False, "report": hint})
+                    continue
+                if stall_state == "stall":
                     ctx.metrics.inc("stalls")
                     ctx.logger.log(
                         "system",
@@ -727,6 +830,19 @@ class Orchestrator:
                         "STALL_DETECTED",
                         ctx.hints[-1] if ctx.hints else "Повторний виклик зупинено.",
                     )
+                    if plan_root is not None and active_node is not None:
+                        old = active_node.status
+                        active_node.set_status("skipped")
+                        ctx.metrics.inc("nodes_skipped")
+                        self._log_plan_event(
+                            ctx, "status", f"{active_node.id} -> skipped (stall)",
+                            ctx.hints[-1] if ctx.hints else "stall",
+                            node_id=active_node.id, **{"from": old, "to": "skipped"},
+                        )
+                        self._promote_done_ancestors(plan_root, active_node.id, ctx)
+                        self.stall_detector.reset()
+                        continue
+                    status = "stall"
                     break
 
                 if self.duplicate_detector.record(tool_name, tool_args, ctx):

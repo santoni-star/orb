@@ -128,11 +128,13 @@ class TestStage3Safety(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             ctx = Context(workdir=Path(tmp), mcp_servers={})
             detector = StallDetector(threshold=3)
-            self.assertFalse(detector.record("bash", {"cmd": "curl wttr.in"}, ctx))
-            self.assertFalse(detector.record("bash", {"cmd": "curl wttr.in"}, ctx))
+            self.assertEqual(detector.record("bash", {"cmd": "curl wttr.in"}, ctx), "ok")
+            self.assertEqual(detector.record("bash", {"cmd": "curl wttr.in"}, ctx), "ok")
             self.assertEqual(ctx.hints, [])
-            self.assertTrue(detector.record("bash", {"cmd": "curl wttr.in"}, ctx))
+            self.assertEqual(detector.record("bash", {"cmd": "curl wttr.in"}, ctx, missing_targets=["#tx-form"]), "warn")
             self.assertEqual(len(ctx.hints), 1)
+            self.assertIn("#tx-form", ctx.hints[0])
+            self.assertEqual(detector.record("bash", {"cmd": "curl wttr.in"}, ctx), "stall")
 
     def test_token_counter_triggers_compaction(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1038,13 +1040,41 @@ class TestDynamicValidationRules(unittest.TestCase):
             def adapter(_p: dict) -> dict:
                 return {"action": "tool_call", "tool": "write", "args": {"path": "a.html", "content": "<h1>hi</h1>"}}
 
-            res = Orchestrator(h, adapter, max_steps=1).run(
+            res = Orchestrator(h, adapter, max_steps=2).run(
                 "page", plugins_dir=PLUGINS_DIR, plan_root=root, review_rules=True
             )
             self.assertEqual(res["plan"]["status"], "failed")
             self.assertEqual(res["metrics"]["rules_rejected"], 1)
             events = JsonlLogger.read_migrated(log)
-            self.assertTrue(any(e["kind"] == "validation_rule_event" and (e.get("data") or {}).get("tag") == "weak_rules" for e in events))
+            self.assertTrue(any(e["kind"] == "validation_rule_event" and e["title"] == "WeakValidationRulesError" for e in events))
+
+    def test_two_stage_stall_warns_then_skips_to_n2(self) -> None:
+        from plan_tree import PlanNode
+        with tempfile.TemporaryDirectory() as tmp:
+            root = PlanNode(
+                id="root",
+                title="Root",
+                status="in_progress",
+                children=[
+                    PlanNode(id="n1", title="Stuck", validation_rules=[{"type": "exists", "target": "#x", "expected": "true"}]),
+                    PlanNode(id="n2", title="Next", validation_rules=[{"type": "exists", "target": "#y", "expected": "true"}]),
+                ],
+            )
+            ctx = Context(workdir=Path(tmp), mcp_servers={})
+            h = Harness(ctx)
+
+            def adapter(p: dict) -> dict:
+                cur = p["plan"]["current"]
+                if cur["id"] == "n1":
+                    return {"action": "tool_call", "tool": "write", "args": {"path": "a.html", "content": "<div>no</div>"}}
+                return {"action": "tool_call", "tool": "write", "args": {"path": "b.html", "content": "<div id='y'>ok</div>"}}
+
+            res = Orchestrator(h, adapter, max_steps=10, stall_threshold=2).run(
+                "two-stage", plugins_dir=PLUGINS_DIR, plan_root=root, max_node_retries=5
+            )
+            self.assertEqual(res["status"], "done")
+            self.assertEqual(res["plan"]["children"][0]["status"], "skipped")
+            self.assertEqual(res["plan"]["children"][1]["status"], "done")
 
     def test_session_summary_tracks_validation_rule_events(self) -> None:
         from harness import aggregate_session_summaries
