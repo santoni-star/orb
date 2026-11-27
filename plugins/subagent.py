@@ -124,7 +124,9 @@ class SubagentPlugin:
 
         ctx.run_subagent = run_subagent
         ctx.services["subagent"] = run_subagent
+        ctx.services["run_subagent"] = run_subagent
 
     def teardown(self, ctx: Any) -> None:
+        ctx.services.pop("run_subagent", None)
         ctx.services.pop("subagent", None)
         ctx.run_subagent = None

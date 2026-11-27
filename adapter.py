@@ -125,6 +125,21 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_subagent",
+            "description": "делегує вузол окремому виклику моделі з ізольованим контекстом, ліміт п'ять тисяч токенів",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "node_id": {"type": "string"},
+                    "max_tokens": {"type": "integer"},
+                },
+                "required": ["node_id"],
+            },
+        },
+    },
 ]
 
 

@@ -938,7 +938,7 @@ class TestFileLocksStage3(unittest.TestCase):
 
 
 class TestStatAndSummaryStage4_5(unittest.TestCase):
-    def test_stat_returns_7_lines(self) -> None:
+    def test_stat_returns_8_lines(self) -> None:
         from tui import format_stat_lines
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "stat.jsonl"
@@ -948,7 +948,7 @@ class TestStatAndSummaryStage4_5(unittest.TestCase):
                 "calc", plugins_dir=PLUGINS_DIR, validate_path="index.html", validate_profile="calculator"
             )
             lines = format_stat_lines(log, ctx.metrics.snapshot(), last_elapsed_s=1.2)
-            self.assertEqual(len(lines), 7)
+            self.assertEqual(len(lines), 8)
             self.assertIn("Задача", lines[0])
             self.assertIn("Субагенти", lines[1])
             self.assertIn("Плагіни", lines[2])
@@ -958,6 +958,8 @@ class TestStatAndSummaryStage4_5(unittest.TestCase):
             self.assertIn("node_analyses", lines[5])
             self.assertIn("admitted_rules", lines[6])
             self.assertIn("resolved_by_edit", lines[6])
+            self.assertIn("subagent_calls", lines[7])
+            self.assertIn("skipped", lines[7])
 
     def test_session_summary_written_and_aggregated(self) -> None:
         from harness import LOG_VERSION, aggregate_session_summaries
@@ -1250,7 +1252,7 @@ class TestSelfCorrectionStage(unittest.TestCase):
             self.assertGreaterEqual(agg["blind_writes"], 1)
             self.assertEqual(agg["node_analyses"], 1)
             stat = format_stat_lines(log, ctx.metrics.snapshot(), last_elapsed_s=0.5)
-            self.assertEqual(len(stat), 7)
+            self.assertEqual(len(stat), 8)
             self.assertIn("blind_writes=", stat[5])
             self.assertIn("node_analyses=1", stat[5])
 
@@ -1444,6 +1446,85 @@ class TestHarnessHardening(unittest.TestCase):
         self.assertIn("analysis", analysis)
         self.assertEqual(len(adapter._messages), 2)  # main conversation untouched
         self.assertEqual(len(sent), 2)
+
+
+class TestSubagentDelegationAndForcedRewrite(unittest.TestCase):
+    def test_model_emits_run_subagent_and_receives_result_in_context(self) -> None:
+        from adapter import TOOL_SCHEMAS
+        from plan_tree import PlanNode
+
+        self.assertTrue(any(t["function"]["name"] == "run_subagent" for t in TOOL_SCHEMAS))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = PlanNode(
+                id="root",
+                title="Parent",
+                status="in_progress",
+                children=[PlanNode(id="n1", title="ChartModule", description="Draw chart")],
+            )
+            ctx = Context(workdir=Path(tmp), mcp_servers={})
+            h = Harness(ctx)
+            step = {"n": 0}
+            seen_report = {}
+
+            def adapter(p: dict) -> dict:
+                if "node" in p and "parent_context" in p and "plan" not in p:
+                    # Inside isolated subagent call
+                    return {"status": "done", "result": "SUBAGENT_CHART_OK", "files_touched": ["chart.js"], "tokens_used": 120}
+                step["n"] += 1
+                if step["n"] == 1:
+                    return {"action": "tool_call", "tool": "run_subagent", "args": {"node_id": "n1", "max_tokens": 5000}}
+                seen_report["val"] = p["report"]
+                return {"action": "done", "summary": "all done"}
+
+            res = Orchestrator(h, adapter, max_steps=4).run("chart", plugins_dir=PLUGINS_DIR, plan_root=root)
+            self.assertEqual(res["status"], "done")
+            self.assertEqual(res["metrics"]["subagent_calls"], 1)
+            self.assertIn("SUBAGENT_CHART_OK", seen_report["val"])
+
+    def test_weak_rules_on_root_forces_rewrite_node_instead_of_error(self) -> None:
+        from plan_tree import PlanNode
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = PlanNode(id="root", title="WeakRoot", status="in_progress", validation_rules=[])
+            ctx = Context(workdir=Path(tmp), mcp_servers={})
+            h = Harness(ctx)
+            step = {"n": 0}
+            reports = []
+
+            def adapter(p: dict) -> dict:
+                step["n"] += 1
+                reports.append(p.get("report", ""))
+                if step["n"] == 1:
+                    # Trying a tool_call before rewrite_node must be blocked, NOT crash with status='error'
+                    return {"action": "tool_call", "tool": "write", "args": {"path": "a.html", "content": "<h1>1</h1>"}}
+                if step["n"] == 2:
+                    return {
+                        "action": "rewrite",
+                        "title": "StrongRoot",
+                        "validation_rules": [{"type": "exists", "target": "#ok", "expected": "true"}],
+                    }
+                return {"action": "tool_call", "tool": "write", "args": {"path": "a.html", "content": "<div id='ok'>1</div>"}}
+
+            res = Orchestrator(h, adapter, max_steps=6).run(
+                "weak", plugins_dir=PLUGINS_DIR, plan_root=root, review_rules=True
+            )
+            self.assertEqual(res["status"], "done")
+            self.assertTrue(any("rewrite_node" in r for r in reports))
+
+    def test_stat_shows_8_lines_with_subagent_calls_vs_skipped(self) -> None:
+        from tui import format_stat_lines
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "s8.jsonl"
+            ctx = Context(workdir=Path(tmp), mcp_servers={}, logger=JsonlLogger(log))
+            h = Harness(ctx)
+            h.load_plugins(PLUGINS_DIR)
+            ctx.metrics.inc("subagent_calls", 2)
+            ctx.metrics.inc("nodes_skipped", 1)
+            h.teardown()
+            lines = format_stat_lines(log, ctx.metrics.snapshot(), last_elapsed_s=1.0)
+            self.assertEqual(len(lines), 8)
+            self.assertIn("subagent_calls=2", lines[7])
+            self.assertIn("skipped=1", lines[7])
 
 
 if __name__ == "__main__":

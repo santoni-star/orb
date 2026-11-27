@@ -689,6 +689,7 @@ class Orchestrator:
         node_failures: dict[str, int] = {}
         pending_fixes: list[dict[str, Any]] = []
         admitted = AdmittedToolCall()
+        force_rewrite_node: str | None = None
 
         def analyze_and_skip(node: PlanNode, failure_text: str) -> None:
             """After max_node_retries: ask the model why the node failed, log node_analysis, skip the node."""
@@ -786,12 +787,13 @@ class Orchestrator:
                     and plan_root is not None
                     and active_node is not None
                     and active_node.id not in reviewed_rule_nodes
+                    and force_rewrite_node != active_node.id
                     and not (use_plan and steps == 0 and active_node.id == "root" and not active_node.children)
                 ):
                     rules_to_review = list(active_node.validation_rules)
                     reject_reason = ""
                     if not rules_to_review:
-                        reject_reason = "WeakValidationRulesError: порожній список validation_rules"
+                        reject_reason = f"WeakValidationRulesError: викликай rewrite_node для {active_node.id} з оновленими validation_rules"
                     else:
                         review_payload = {
                             "action_request": "review_validation_rules",
@@ -801,11 +803,13 @@ class Orchestrator:
                         }
                         review_res = self.model_adapter(review_payload)
                         if review_res.get("accept", True) is False or review_res.get("reject_weak") is True:
-                            reject_reason = f"WeakValidationRulesError: {review_res.get('reason') or 'правила відхилено'}"
+                            reject_reason = f"WeakValidationRulesError: викликай rewrite_node для {active_node.id} з оновленими validation_rules"
 
                     if reject_reason:
                         ctx.metrics.inc("rules_rejected", max(1, len(rules_to_review)))
                         report = reject_reason
+                        if reject_reason not in ctx.hints:
+                            ctx.hints.append(reject_reason)
                         ctx.logger.log(
                             "system",
                             "validation_rule_event",
@@ -819,29 +823,9 @@ class Orchestrator:
                             ctx, "status", f"{active_node.id} -> failed (weak_rules)", reject_reason,
                             node_id=active_node.id, **{"from": old, "to": "failed"}, tag="weak_rules", error=reject_reason,
                         )
-                        # Give model a chance to rewrite the node with stronger validation_rules
-                        steps += 1
-                        ctx.metrics.inc("steps")
-                        rw_payload = self._build_context(task, report, steps, plan_root=plan_root, active_node=active_node)
-                        rw_decision = self.model_adapter(rw_payload)
-                        if rw_decision.get("action") == "rewrite":
-                            if "title" in rw_decision:
-                                active_node.title = str(rw_decision["title"])
-                            if "description" in rw_decision:
-                                active_node.description = str(rw_decision["description"])
-                            if "validation_rules" in rw_decision:
-                                from plan_tree import ValidationRule
-                                active_node.validation_rules = [ValidationRule.from_dict(r).to_dict() for r in rw_decision["validation_rules"]]
-                            active_node.set_status("in_progress")
-                            self._log_plan_event(
-                                ctx, "rewrite", f"Переписано {active_node.id}", active_node.title,
-                                node_id=active_node.id, title=active_node.title,
-                                validation_rules=active_node.validation_rules, to="in_progress",
-                            )
-                            continue
-                        status = "error"
-                        break
-                    reviewed_rule_nodes.add(active_node.id)
+                        force_rewrite_node = active_node.id
+                    else:
+                        reviewed_rule_nodes.add(active_node.id)
 
                 payload = self._build_context(
                     task, report, steps, plan_root=plan_root, active_node=active_node, pending_fixes=pending_fixes
@@ -906,6 +890,8 @@ class Orchestrator:
                     children_dicts = decision.get("children") or []
                     for ch_d in children_dicts:
                         plan_root.add_child(PlanNode.from_dict(ch_d))
+                    if force_rewrite_node == plan_root.id and children_dicts:
+                        force_rewrite_node = None
                     self._log_plan_event(
                         ctx, "add_children", f"Додано підзадач: {len(children_dicts)}",
                         parent_id=plan_root.id, children=children_dicts,
@@ -929,11 +915,17 @@ class Orchestrator:
                         active_node.description = str(decision["description"])
                     if "children" in decision:
                         active_node.children = [PlanNode.from_dict(c) for c in decision["children"]]
+                    if "validation_rules" in decision:
+                        from plan_tree import ValidationRule
+                        active_node.validation_rules = [ValidationRule.from_dict(r).to_dict() for r in decision["validation_rules"]]
+                    if force_rewrite_node == active_node.id:
+                        force_rewrite_node = None
                     active_node.set_status("in_progress")
                     self._log_plan_event(
                         ctx, "rewrite", f"Переписано {active_node.id}", active_node.title,
                         node_id=active_node.id, title=active_node.title,
                         description=active_node.description,
+                        validation_rules=active_node.validation_rules,
                         children=[c.to_dict() for c in active_node.children],
                         to="in_progress",
                     )
@@ -968,6 +960,16 @@ class Orchestrator:
                 tool_name = decision["tool"]
                 tool_args = decision.get("args", {})
                 ctx.logger.log("task", "tool_call", tool_name, json.dumps(tool_args, ensure_ascii=False))
+
+                # Hard gate: while a node is blocked by weak_rules, force rewrite_node before any tool_call
+                if force_rewrite_node is not None and active_node is not None and active_node.id == force_rewrite_node:
+                    err_msg = f"AdmittingError: викликай rewrite_node для {force_rewrite_node} з оновленими validation_rules"
+                    ctx.metrics.inc("admitting_errors")
+                    ctx.metrics.inc("tool_errors")
+                    report = err_msg
+                    ctx.logger.log("task", "tool_error", tool_name, err_msg, data={"error_type": "AdmittingError", "tool": tool_name})
+                    ctx.history.append({"step": steps, "tool": tool_name, "ok": False, "report": err_msg})
+                    continue
 
                 if self.circuit_breaker.is_open(tool_name):
                     status = "circuit_open"
@@ -1049,6 +1051,47 @@ class Orchestrator:
                         node_failures[active_node.id] = node_failures.get(active_node.id, 0) + 1
                         if node_failures[active_node.id] > max_node_retries:
                             analyze_and_skip(active_node, admit_err)
+                    continue
+
+                # Handle model-emitted `run_subagent(node_id, max_tokens)` tool call
+                if tool_name == "run_subagent" and ctx.run_subagent is not None:
+                    req_node_id = str(tool_args.get("node_id") or (active_node.id if active_node else "root"))
+                    max_tok = int(tool_args.get("max_tokens") or 5000)
+                    target_node = plan_root.find(req_node_id) if plan_root is not None else None
+                    node_dict = (
+                        target_node.to_dict()
+                        if target_node is not None
+                        else {"id": req_node_id, "title": req_node_id, "description": task}
+                    )
+
+                    def _sub_runner(sub_ctx: dict[str, Any]) -> dict[str, Any]:
+                        sub_res = self.model_adapter(sub_ctx)
+                        if "status" in sub_res and "result" in sub_res and "files_touched" in sub_res:
+                            return sub_res
+                        usage = sub_res.get("usage") or {}
+                        tok = int(usage.get("total", 0) or 0) or max(1, len(str(sub_res)) // 4)
+                        return {
+                            "status": "done",
+                            "result": str(sub_res.get("summary") or sub_res.get("result") or sub_res),
+                            "files_touched": list(sub_res.get("files_touched") or []),
+                            "next_steps": list(sub_res.get("next_steps") or []),
+                            "tokens_used": tok,
+                            "steps_used": 1,
+                        }
+
+                    ctx.metrics.inc("tool_calls")
+                    t0 = time.monotonic()
+                    sub_out = ctx.run_subagent(
+                        node=node_dict,
+                        runner=_sub_runner,
+                        sibling_summaries=[],
+                        tool_descriptions={"read": "Read file", "write": "Write file", "edit": "Edit file"},
+                        token_limit=max_tok,
+                    )
+                    elapsed_s = round(time.monotonic() - t0, 2)
+                    report = json.dumps(sub_out, ensure_ascii=False)
+                    ctx.logger.log("task", "tool_result", "run_subagent", report[:300], data={"elapsed_s": elapsed_s})
+                    ctx.history.append({"step": steps, "tool": "run_subagent", "ok": True, "report": report})
                     continue
 
                 tool_fn = ctx.services.get(tool_name)
@@ -1248,6 +1291,8 @@ class Orchestrator:
                 "prompt_tokens": int(snap.get("prompt_tokens", 0)),
                 "completion_tokens": int(snap.get("completion_tokens", 0)),
                 "subagent_tokens": sub_toks,
+                "subagent_calls": int(snap.get("subagent_calls", 0)),
+                "nodes_skipped": int(snap.get("nodes_skipped", 0)),
                 "stalls": int(snap.get("stalls", 0)),
                 "breaker": int(snap.get("circuit_open", 0)),
                 "rules_generated": int(snap.get("rules_generated", 0)),
@@ -1294,6 +1339,8 @@ def aggregate_session_summaries(log_path_or_events: str | Path | list[dict[str, 
         "steps": 0,
         "parent_tokens": 0,
         "subagent_tokens": 0,
+        "subagent_calls": 0,
+        "nodes_skipped": 0,
         "stalls": 0,
         "breaker": 0,
         "rules_generated": 0,
@@ -1317,6 +1364,8 @@ def aggregate_session_summaries(log_path_or_events: str | Path | list[dict[str, 
         agg["steps"] += int(data.get("steps", 0) or 0)
         agg["parent_tokens"] += int(data.get("parent_tokens", 0) or 0)
         agg["subagent_tokens"] += int(data.get("subagent_tokens", 0) or 0)
+        agg["subagent_calls"] += int(data.get("subagent_calls", 0) or 0)
+        agg["nodes_skipped"] += int(data.get("nodes_skipped", 0) or 0)
         agg["stalls"] += int(data.get("stalls", 0) or 0)
         agg["breaker"] += int(data.get("breaker", 0) or 0)
         agg["rules_generated"] += int(data.get("rules_generated", 0) or 0)
