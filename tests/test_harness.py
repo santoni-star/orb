@@ -471,6 +471,13 @@ class TestTokenEconomy(unittest.TestCase):
         self.assertLessEqual(final_orb_chars, 5000)
         self.assertGreaterEqual(savings_pct, 60.0)
 
+    def test_slash_command_autocomplete_matches(self) -> None:
+        from tui import match_slash_commands
+        matches = match_slash_commands("/p")
+        self.assertTrue(any(cmd == "/provider" for cmd, _ in matches))
+        self.assertGreaterEqual(len(match_slash_commands("/")), 10)
+        self.assertEqual(match_slash_commands("hello"), [])
+
 
 if __name__ == "__main__":
     unittest.main()

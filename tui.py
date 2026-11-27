@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 import textwrap
 import threading
@@ -60,6 +61,169 @@ FG_RED = "\033[38;2;247;118;142m"
 BG_USER = "\033[48;2;28;43;75m"
 BG_TOOL_OK = "\033[48;2;21;37;21m"
 BG_TOOL_ERR = "\033[48;2;48;20;24m"
+
+
+SLASH_COMMANDS: list[tuple[str, str]] = [
+    ("/provider", "налаштувати OpenAI-сумісний провайдер"),
+    ("/mcp", "показати підключені MCP-сервери"),
+    ("/test", "перевірити з'єднання з API (/models)"),
+    ("/timeout", "змінити таймаут запиту (/timeout 30)"),
+    ("/allow", "керувати allowlist хостів (/allow * або -)"),
+    ("/openai", "перемкнути на OpenAI-сумісний режим"),
+    ("/auto", "перемкнути на локальний демо-режим"),
+    ("/calc", "демо: калькулятор із валідатором"),
+    ("/weather", "демо: погода з allowlist"),
+    ("/stall", "демо: спрацювання stall-детектора"),
+    ("/verbose", "увімкнути/вимкнути повний системний лог"),
+    ("/web", "відкрити веб-інтерфейс у браузері"),
+    ("/help", "показати довідку"),
+    ("/quit", "вийти з ORB"),
+]
+
+
+def match_slash_commands(prefix: str) -> list[tuple[str, str]]:
+    if not prefix.startswith("/"):
+        return []
+    q = prefix.split()[0].lower()
+    return [(cmd, desc) for cmd, desc in SLASH_COMMANDS if cmd.startswith(q)]
+
+
+def _read_key_windows() -> str:
+    import msvcrt
+    ch = msvcrt.getwch()
+    if ch in ("\x00", "\xe0"):
+        code = msvcrt.getwch()
+        return {
+            "H": "UP",
+            "P": "DOWN",
+            "K": "LEFT",
+            "M": "RIGHT",
+            "G": "HOME",
+            "O": "END",
+            "S": "DEL",
+        }.get(code, "")
+    if ch == "\r":
+        return "ENTER"
+    if ch == "\x08":
+        return "BACKSPACE"
+    if ch == "\t":
+        return "TAB"
+    if ch == "\x03":
+        raise KeyboardInterrupt
+    if ch == "\x04":
+        raise EOFError
+    return ch
+
+
+def _read_key_posix() -> str:
+    import termios
+    import tty
+
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    try:
+        tty.setraw(fd)
+        ch = sys.stdin.read(1)
+        if ch == "\x1b":
+            nxt = sys.stdin.read(1)
+            if nxt == "[":
+                code = sys.stdin.read(1)
+                if code in ("A", "B", "C", "D", "H", "F"):
+                    return {"A": "UP", "B": "DOWN", "C": "RIGHT", "D": "LEFT", "H": "HOME", "F": "END"}[code]
+                if code == "3":
+                    sys.stdin.read(1)  # '~'
+                    return "DEL"
+            return ""
+        if ch in ("\r", "\n"):
+            return "ENTER"
+        if ch in ("\x7f", "\x08"):
+            return "BACKSPACE"
+        if ch == "\t":
+            return "TAB"
+        if ch == "\x03":
+            raise KeyboardInterrupt
+        if ch == "\x04":
+            raise EOFError
+        return ch
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+def read_command_line(prompt_text: str, history: list[str], dock_row: int) -> str:
+    """Interactive line editor with arrow-key navigation, history, and live `/` suggestions."""
+    if not sys.stdin.isatty():
+        return input(prompt_text).strip()
+
+    buf: list[str] = []
+    cursor = 0
+    hist_idx = len(history)
+    draft = ""
+
+    def _redraw() -> None:
+        width, rows = _term_size()
+        text = "".join(buf)
+        # Show live `/` suggestions on the status row (bottom line) while typing
+        matches = match_slash_commands(text)
+        if matches:
+            hint_items = "  ".join(f"{cmd} ({desc})" for cmd, desc in matches[:3])
+            hint_line = f"Tab: {hint_items}"[:width]
+            print(f"\033[{rows};1H\033[K{FG_CYAN}{hint_line}{RESET}", end="")
+        # Render prompt + buffer on dock_row and position cursor accurately
+        visible_prompt_len = 5  # "orb> "
+        max_buf = max(10, width - visible_prompt_len - 1)
+        shown = text[-max_buf:] if len(text) > max_buf else text
+        offset = len(text) - len(shown)
+        cur_col = visible_prompt_len + max(0, cursor - offset) + 1
+        print(f"\033[{dock_row};1H\033[K{prompt_text}{shown}\033[{dock_row};{cur_col}H", end="", flush=True)
+
+    _redraw()
+    read_key = _read_key_windows if os.name == "nt" else _read_key_posix
+
+    while True:
+        key = read_key()
+        if key == "ENTER":
+            return "".join(buf).strip()
+        if key == "BACKSPACE":
+            if cursor > 0:
+                buf.pop(cursor - 1)
+                cursor -= 1
+        elif key == "DEL":
+            if cursor < len(buf):
+                buf.pop(cursor)
+        elif key == "LEFT":
+            if cursor > 0:
+                cursor -= 1
+        elif key == "RIGHT":
+            if cursor < len(buf):
+                cursor += 1
+        elif key == "HOME":
+            cursor = 0
+        elif key == "END":
+            cursor = len(buf)
+        elif key == "UP":
+            if history and hist_idx > 0:
+                if hist_idx == len(history):
+                    draft = "".join(buf)
+                hist_idx -= 1
+                buf = list(history[hist_idx])
+                cursor = len(buf)
+        elif key == "DOWN":
+            if hist_idx < len(history):
+                hist_idx += 1
+                next_text = draft if hist_idx == len(history) else history[hist_idx]
+                buf = list(next_text)
+                cursor = len(buf)
+        elif key == "TAB":
+            matches = match_slash_commands("".join(buf))
+            if matches:
+                completed = matches[0][0] + " "
+                buf = list(completed)
+                cursor = len(buf)
+        elif len(key) == 1 and key.isprintable():
+            buf.insert(cursor, key)
+            cursor += 1
+
+        _redraw()
 
 
 def _term_size() -> tuple[int, int]:
@@ -381,6 +545,7 @@ def run_tui() -> None:
     try:
         workdir = Path.cwd()
         log_path = workdir / ".orb" / "run.jsonl"
+        cmd_history: list[str] = []
 
         while True:
                 draw_bottom_dock(
@@ -394,8 +559,9 @@ def run_tui() -> None:
                     total_completion_tokens,
                     last_tokens,
                 )
+                _, rows = _term_size()
                 try:
-                    line = input(f"{FG_CYAN}orb>{RESET} ").strip()
+                    line = read_command_line(f"{FG_CYAN}orb>{RESET} ", cmd_history, dock_row=rows - 2)
                 except (EOFError, KeyboardInterrupt):
                     _focus_scroll_region()
                     print("\nВихід.")
@@ -406,6 +572,8 @@ def run_tui() -> None:
 
                 if not line:
                     continue
+                if not cmd_history or cmd_history[-1] != line:
+                    cmd_history.append(line)
                 if line in ("/quit", "/exit", "/q"):
                     break
                 if line == "/help":
