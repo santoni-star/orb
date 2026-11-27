@@ -96,6 +96,7 @@ class TestStage2LifecycleAndRollback(unittest.TestCase):
             harness = Harness(ctx=ctx)
             harness.load_plugins(PLUGINS_DIR)
 
+            harness.services["read"]("note.txt")
             harness.services["edit"]("note.txt", "world", "obert")
             self.assertEqual(target.read_text(encoding="utf-8"), "hello obert")
 
@@ -215,7 +216,7 @@ class TestStage5Orchestrator(unittest.TestCase):
                 validate_profile="calculator",
             )
             self.assertEqual(result["status"], "done")
-            self.assertEqual(result["steps"], 3)
+            self.assertEqual(result["steps"], 4)
             html = (Path(tmp) / "index.html").read_text(encoding="utf-8")
             self.assertIn('data-digit="7"', html)
             self.assertTrue(log_file.exists())
@@ -645,6 +646,331 @@ class TestPlanTreeStage1(unittest.TestCase):
                 "Crash test", plugins_dir=PLUGINS_DIR, resume_from=crash_log
             )
             self.assertEqual(res2["status"], "done")
+
+
+class TestContractsStage1(unittest.TestCase):
+    """16 invariant contract tests across 6 groups: reversibility, isolation, projection, logging, metrics, format."""
+
+    # --- 1. Reversibility (4 tests) ---
+    def test_contract_write_without_backup_raises(self) -> None:
+        from errors import BackupMissingError
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "f.txt"
+            p.write_text("orig", encoding="utf-8")
+            h = Harness(Context(workdir=Path(tmp), mcp_servers={}))
+            h.load_plugins(PLUGINS_DIR)
+            with self.assertRaises(BackupMissingError):
+                h.services["write"]("f.txt", "new", skip_backup=True)
+            h.teardown()
+
+    def test_contract_edit_without_read_raises(self) -> None:
+        from errors import EditWithoutReadError
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "f.txt").write_text("abc", encoding="utf-8")
+            h = Harness(Context(workdir=Path(tmp), mcp_servers={}))
+            h.load_plugins(PLUGINS_DIR)
+            with self.assertRaises(EditWithoutReadError):
+                h.services["edit"]("f.txt", "abc", "xyz")
+            h.teardown()
+
+    def test_contract_teardown_without_backup_raises_incomplete(self) -> None:
+        from errors import TeardownIncompleteError
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "f.txt").write_text("abc", encoding="utf-8")
+            ctx = Context(workdir=Path(tmp), mcp_servers={}, rollback_on_teardown=True)
+            h = Harness(ctx)
+            h.load_plugins(PLUGINS_DIR)
+            h.services["read"]("f.txt")
+            h.services["edit"]("f.txt", "abc", "xyz")
+            ctx.backups.clear()
+            ctx.backups_bytes.clear()
+            with self.assertRaises(TeardownIncompleteError):
+                h.teardown()
+
+    def test_contract_rollback_is_byte_for_byte_identical(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            raw_bytes = b"line1\r\nline2\r\n"
+            p = Path(tmp) / "crlf.txt"
+            p.write_bytes(raw_bytes)
+            ctx = Context(workdir=Path(tmp), mcp_servers={}, rollback_on_teardown=True)
+            h = Harness(ctx)
+            h.load_plugins(PLUGINS_DIR)
+            h.services["read"]("crlf.txt")
+            h.services["edit"]("crlf.txt", "line2", "changed")
+            h.teardown()
+            self.assertEqual(p.read_bytes(), raw_bytes)
+
+    # --- 2. Isolation (2 tests) ---
+    def test_contract_plugins_do_not_import_harness(self) -> None:
+        for py_file in PLUGINS_DIR.glob("*.py"):
+            src = py_file.read_text(encoding="utf-8")
+            self.assertNotIn("import harness", src)
+            self.assertNotIn("from harness", src)
+
+    def test_contract_model_context_hides_backup_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "secret.txt").write_text("123", encoding="utf-8")
+            ctx = Context(workdir=Path(tmp), mcp_servers={})
+            h = Harness(ctx)
+            h.load_plugins(PLUGINS_DIR)
+            h.services["write"]("secret.txt", "456")
+            orch = Orchestrator(h, lambda _p: {"action": "done"}, max_steps=2)
+            payload = orch._build_context("task", "", 0)
+            self.assertNotIn("backups", payload)
+            self.assertNotIn("backups_bytes", payload)
+            h.teardown()
+
+    # --- 3. Projection (2 tests) ---
+    def test_contract_projection_hides_completed_branch_descriptions(self) -> None:
+        from plan_tree import PlanNode
+        root = PlanNode("root", "Root")
+        done_b = root.add_child(PlanNode("b1", "DoneBranch", description="HIDDEN_DONE_TEXT", status="done"))
+        done_b.add_child(PlanNode("b1_1", "Leaf", description="HIDDEN_LEAF_TEXT", status="done"))
+        cur_b = root.add_child(PlanNode("b2", "ActiveBranch", status="in_progress"))
+        cur_b.add_child(PlanNode("b2_1", "CurrentLeaf", description="VISIBLE_CUR", status="in_progress"))
+        view = root.build_context_view()
+        s = json.dumps(view, ensure_ascii=False)
+        self.assertNotIn("HIDDEN_DONE_TEXT", s)
+        self.assertNotIn("HIDDEN_LEAF_TEXT", s)
+        self.assertIn("VISIBLE_CUR", s)
+
+    def test_contract_subagent_context_excludes_parent_history(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = Context(workdir=Path(tmp), mcp_servers={})
+            ctx.history.append({"step": 1, "tool": "bash", "report": "PARENT_SECRET_HISTORY"})
+            h = Harness(ctx)
+            h.load_plugins(PLUGINS_DIR)
+            captured = {}
+
+            def runner(sub_ctx: dict) -> dict:
+                captured.update(sub_ctx)
+                return {"status": "done", "result": "ok", "files_touched": []}
+
+            ctx.run_subagent({"id": "n1", "title": "Sub", "description": "Do work"}, runner)
+            self.assertNotIn("history", captured)
+            self.assertNotIn("PARENT_SECRET_HISTORY", json.dumps(captured))
+            h.teardown()
+
+    # --- 4. Logging (3 tests) ---
+    def test_contract_stall_writes_jsonl_record(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "s.jsonl"
+            ctx = Context(workdir=Path(tmp), mcp_servers={}, logger=JsonlLogger(log))
+            h = Harness(ctx)
+            Orchestrator(h, WeatherAdapter(), max_steps=5, stall_threshold=3).run("w", plugins_dir=PLUGINS_DIR)
+            kinds = [e["kind"] for e in JsonlLogger.read_migrated(log)]
+            self.assertIn("stall", kinds)
+
+    def test_contract_circuit_breaker_writes_jsonl_record(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "cb.jsonl"
+            ctx = Context(workdir=Path(tmp), mcp_servers={}, logger=JsonlLogger(log))
+            h = Harness(ctx)
+            idx = {"n": 0}
+
+            def failing_adapter(_p: dict) -> dict:
+                idx["n"] += 1
+                return {"action": "tool_call", "tool": "read", "args": {"path": f"no_{idx['n']}.txt"}}
+
+            Orchestrator(h, failing_adapter, max_steps=6, circuit_threshold=2).run("cb", plugins_dir=PLUGINS_DIR)
+            kinds = [e["kind"] for e in JsonlLogger.read_migrated(log)]
+            self.assertIn("circuit_breaker", kinds)
+
+    def test_contract_partial_writes_jsonl_record(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "p.jsonl"
+            ctx = Context(workdir=Path(tmp), mcp_servers={}, logger=JsonlLogger(log))
+            h = Harness(ctx)
+            h.load_plugins(PLUGINS_DIR)
+            res = ctx.run_subagent(
+                {"id": "n1", "title": "Big", "description": "x"},
+                lambda _c: {"status": "done", "result": "ok", "files_touched": [], "tokens_used": 6000},
+            )
+            self.assertEqual(res["status"], "partial")
+            kinds = [e["kind"] for e in JsonlLogger.read_migrated(log)]
+            self.assertIn("partial", kinds)
+            h.teardown()
+
+    # --- 5. Metrics (2 tests) ---
+    def test_contract_subagent_tokens_isolated_from_parent_tokens(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = Context(workdir=Path(tmp), mcp_servers={})
+            h = Harness(ctx)
+            h.load_plugins(PLUGINS_DIR)
+            ctx.metrics.inc("prompt_tokens", 100)
+            ctx.run_subagent(
+                {"id": "n1", "title": "Sub", "description": "work"},
+                lambda _c: {"status": "done", "result": "ok", "files_touched": [], "tokens_used": 250},
+            )
+            self.assertEqual(ctx.metrics.get("prompt_tokens"), 100)
+            self.assertEqual(ctx.metrics.get("subagent_tokens"), 250)
+            h.teardown()
+
+    def test_contract_metrics_track_subagent_within_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = Context(workdir=Path(tmp), mcp_servers={})
+            h = Harness(ctx)
+            h.load_plugins(PLUGINS_DIR)
+            ctx.run_subagent(
+                {"id": "n1", "title": "Sub", "description": "work"},
+                lambda _c: {"status": "done", "result": "ok", "files_touched": [], "tokens_used": 500},
+            )
+            self.assertEqual(ctx.metrics.get("subagent_within_limit"), 1)
+            h.teardown()
+
+    # --- 6. Format (3 tests) ---
+    def test_contract_subagent_rejects_missing_status(self) -> None:
+        from errors import SubagentFormatError
+        from plugins.subagent import validate_subagent_result
+        with self.assertRaises(SubagentFormatError):
+            validate_subagent_result({"result": "ok", "files_touched": []})
+
+    def test_contract_subagent_rejects_missing_result(self) -> None:
+        from errors import SubagentFormatError
+        from plugins.subagent import validate_subagent_result
+        with self.assertRaises(SubagentFormatError):
+            validate_subagent_result({"status": "done", "files_touched": []})
+
+    def test_contract_subagent_rejects_missing_files_touched(self) -> None:
+        from errors import SubagentFormatError
+        from plugins.subagent import validate_subagent_result
+        with self.assertRaises(SubagentFormatError):
+            validate_subagent_result({"status": "done", "result": "ok"})
+
+
+class TestSubagentStage2(unittest.TestCase):
+    def test_subagent_minimal_context_and_partial_on_5k_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = Context(workdir=Path(tmp), mcp_servers={})
+            h = Harness(ctx)
+            h.load_plugins(PLUGINS_DIR)
+            res = ctx.run_subagent(
+                {"id": "n1", "title": "Huge", "description": "x" * 25000},
+                lambda _c: {"status": "done", "result": "ok", "files_touched": []},
+            )
+            self.assertEqual(res["status"], "partial")
+            self.assertIn("next_steps", res)
+            h.teardown()
+
+    def test_subagent_concurrency_limit_of_2(self) -> None:
+        import threading
+        import time
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = Context(workdir=Path(tmp), mcp_servers={})
+            h = Harness(ctx)
+            h.load_plugins(PLUGINS_DIR)
+
+            active = {"now": 0, "max": 0}
+            guard = threading.Lock()
+
+            def slow_runner(_c: dict) -> dict:
+                with guard:
+                    active["now"] += 1
+                    active["max"] = max(active["max"], active["now"])
+                time.sleep(0.05)
+                with guard:
+                    active["now"] -= 1
+                return {"status": "done", "result": "ok", "files_touched": []}
+
+            threads = [
+                threading.Thread(target=ctx.run_subagent, args=({"id": f"n{i}", "title": "t"}, slow_runner))
+                for i in range(3)
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            self.assertLessEqual(active["max"], 2)
+            h.teardown()
+
+    def test_subagent_step_threshold_and_calibration_log(self) -> None:
+        from plugins.subagent import SUBAGENT_STEP_THRESHOLD
+        self.assertEqual(SUBAGENT_STEP_THRESHOLD, 5)
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "cal.jsonl"
+            ctx = Context(workdir=Path(tmp), mcp_servers={}, logger=JsonlLogger(log))
+            h = Harness(ctx)
+            h.load_plugins(PLUGINS_DIR)
+            ctx.run_subagent(
+                {"id": "n1", "title": "Calibrate", "description": "work"},
+                lambda _c: {"status": "done", "result": "ok", "files_touched": ["a.py"], "steps_used": 4},
+                sibling_summaries=["s1", "s2", "s3"],
+            )
+            cal = [e for e in JsonlLogger.read_migrated(log) if e["kind"] == "subagent_calibration"]
+            self.assertEqual(len(cal), 1)
+            self.assertEqual(cal[0]["data"]["steps"], 4)
+            h.teardown()
+
+
+class TestFileLocksStage3(unittest.TestCase):
+    def test_second_owner_fails_when_file_is_locked(self) -> None:
+        from errors import FileLockError
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = Context(workdir=Path(tmp), mcp_servers={})
+            ctx.locks.default_timeout = 0.05
+            ctx.locks.acquire(Path(tmp) / "a.txt", owner="sub1")
+            with self.assertRaises(FileLockError):
+                ctx.locks.acquire(Path(tmp) / "a.txt", owner="sub2")
+            ctx.locks.release_all()
+
+    def test_lock_released_when_write_or_edit_raises(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "a.txt").write_text("hello", encoding="utf-8")
+            ctx = Context(workdir=Path(tmp), mcp_servers={})
+            h = Harness(ctx)
+            h.load_plugins(PLUGINS_DIR)
+            h.services["read"]("a.txt")
+            with self.assertRaises(ValueError):
+                h.services["edit"]("a.txt", "MISSING", "x")
+            self.assertEqual(ctx.locks.active_locks(), {})
+            h.teardown()
+
+    def test_teardown_releases_all_locks_even_on_exception(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = Context(workdir=Path(tmp), mcp_servers={})
+            h = Harness(ctx)
+            h.load_plugins(PLUGINS_DIR)
+            ctx.locks.acquire(Path(tmp) / "stuck.txt", owner="sub1")
+            h.teardown()
+            self.assertEqual(ctx.locks.active_locks(), {})
+
+
+class TestStatAndSummaryStage4_5(unittest.TestCase):
+    def test_stat_returns_4_lines(self) -> None:
+        from tui import format_stat_lines
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "stat.jsonl"
+            ctx = Context(workdir=Path(tmp), mcp_servers={}, logger=JsonlLogger(log))
+            h = Harness(ctx)
+            Orchestrator(h, CalculatorAdapter("index.html"), max_steps=6).run(
+                "calc", plugins_dir=PLUGINS_DIR, validate_path="index.html", validate_profile="calculator"
+            )
+            lines = format_stat_lines(log, ctx.metrics.snapshot(), last_elapsed_s=1.2)
+            self.assertEqual(len(lines), 4)
+            self.assertIn("Задача", lines[0])
+            self.assertIn("Субагенти", lines[1])
+            self.assertIn("Плагіни", lines[2])
+            self.assertIn("JSONL", lines[3])
+
+    def test_session_summary_written_and_aggregated(self) -> None:
+        from harness import LOG_VERSION, aggregate_session_summaries
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "multi.jsonl"
+            for _ in range(2):
+                ctx = Context(workdir=Path(tmp), mcp_servers={}, logger=JsonlLogger(log))
+                h = Harness(ctx)
+                Orchestrator(h, CalculatorAdapter("index.html"), max_steps=6).run(
+                    "calc", plugins_dir=PLUGINS_DIR, validate_path="index.html", validate_profile="calculator"
+                )
+            events = JsonlLogger.read_migrated(log)
+            summaries = [e for e in events if e["kind"] == "session_summary"]
+            self.assertEqual(len(summaries), 2)
+            self.assertEqual(summaries[0]["data"]["version"], LOG_VERSION)
+            self.assertEqual(summaries[0]["data"]["plan_event"], "session_summary")
+
+            agg = aggregate_session_summaries(log)
+            self.assertEqual(agg["sessions"], 2)
+            self.assertEqual(agg["steps"], 8)
 
 
 if __name__ == "__main__":

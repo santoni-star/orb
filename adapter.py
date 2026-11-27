@@ -401,11 +401,12 @@ def calculator_page(seven: bool = True) -> str:
 
 
 class CalculatorAdapter:
-    """Deterministic adapter for the calculator scenario (writes missing-7, then fixes via edit)."""
+    """Deterministic adapter for the calculator scenario (write -> read -> edit -> done)."""
 
     def __init__(self, target_file: str = "index.html") -> None:
         self.target_file = target_file
         self._wrote = False
+        self._read = False
 
     def __call__(self, ctx: dict[str, Any]) -> dict[str, Any]:
         report = ctx.get("report", "")
@@ -416,11 +417,12 @@ class CalculatorAdapter:
                 "tool": "write",
                 "args": {"path": self.target_file, "content": calculator_page(seven=False)},
             }
-        if "немає цифр: 7" in report:
+        if not self._read:
+            self._read = True
             return {
                 "action": "tool_call",
-                "tool": "edit",
-                "args": {"path": self.target_file, "find": SEVEN_MARKER, "replace": SEVEN_BUTTON},
+                "tool": "read",
+                "args": {"path": self.target_file},
             }
         if "усі перевірки зелені" in report:
             return {"action": "done", "summary": "Сторінка зібрана, структура та поведінка зелені."}

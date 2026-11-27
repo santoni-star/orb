@@ -16,6 +16,7 @@ class ReadPlugin:
             target = ctx.resolve_path(path)
             if not target.exists():
                 raise FileNotFoundError(f"Файл не знайдено: {path}")
+            ctx.read_files.add(str(target))
             return target.read_text(encoding="utf-8")
 
         ctx.services["read"] = read_file

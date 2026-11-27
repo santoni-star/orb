@@ -20,6 +20,14 @@ from pathlib import Path
 import time
 from typing import Any, Callable, Protocol, runtime_checkable
 
+from errors import (
+    BackupMissingError,
+    EditWithoutReadError,
+    FileLockError,
+    SubagentFormatError,
+    TeardownIncompleteError,
+)
+from locks import FileLockManager
 from plan_tree import PlanMigrator, PlanNode, VALID_STATUSES
 
 
@@ -131,7 +139,11 @@ class Context:
     tool_schemas: dict[str, dict[str, Any]] = field(default_factory=dict)
     mcp_servers: dict[str, dict[str, Any]] | None = None
     backups: dict[str, str] = field(default_factory=dict)
+    backups_bytes: dict[str, bytes] = field(default_factory=dict)
+    read_files: set[str] = field(default_factory=set)
     created_files: set[str] = field(default_factory=set)
+    locks: FileLockManager = field(default_factory=FileLockManager)
+    run_subagent: Callable[..., dict[str, Any]] | None = None
     hints: list[str] = field(default_factory=list)
     history: list[dict[str, Any]] = field(default_factory=list)
     logger: JsonlLogger = field(default_factory=JsonlLogger)
@@ -432,16 +444,25 @@ class Harness:
         return [p.name for p in self.loaded_plugins]
 
     def teardown(self) -> list[str]:
-        """Call teardown() on all loaded plugins in reverse initialization order."""
+        """Call teardown() on all loaded plugins in reverse initialization order and release locks."""
         torn_down: list[str] = []
-        for plugin in reversed(self.loaded_plugins):
-            try:
-                plugin.teardown(self.ctx)
-                self.ctx.logger.log("system", "teardown", f"teardown {plugin.name}", "Сервіс знято.")
-            except Exception as exc:
-                self.ctx.logger.log("system", "teardown_error", f"teardown {plugin.name}", str(exc))
-            torn_down.append(plugin.name)
-        self.loaded_plugins.clear()
+        incomplete_errors: list[str] = []
+        try:
+            for plugin in reversed(self.loaded_plugins):
+                try:
+                    plugin.teardown(self.ctx)
+                    self.ctx.logger.log("system", "teardown", f"teardown {plugin.name}", "Сервіс знято.")
+                except TeardownIncompleteError as exc:
+                    self.ctx.logger.log("system", "teardown_error", f"teardown {plugin.name}", str(exc))
+                    incomplete_errors.append(str(exc))
+                except Exception as exc:
+                    self.ctx.logger.log("system", "teardown_error", f"teardown {plugin.name}", str(exc))
+                torn_down.append(plugin.name)
+        finally:
+            self.ctx.locks.release_all()
+            self.loaded_plugins.clear()
+        if incomplete_errors:
+            raise TeardownIncompleteError("; ".join(incomplete_errors))
         return torn_down
 
 
@@ -537,6 +558,7 @@ class Orchestrator:
             plan_root = PlanNode(id="root", title=task, description=task, status="in_progress")
             self._log_plan_event(ctx, "create_root", f"Корінь плану: {task}", node=plan_root.to_dict())
 
+        run_t0 = time.monotonic()
         self.harness.load_plugins(plugins_dir=plugins_dir, plugins=plugins)
         ctx.logger.log("task", "turn_start", "Хід відкрито", task)
 
@@ -800,6 +822,30 @@ class Orchestrator:
                         )
         finally:
             self.harness.teardown()
+            elapsed_run = round(time.monotonic() - run_t0, 3)
+            snap = ctx.metrics.snapshot()
+            parent_toks = int(snap.get("prompt_tokens", 0)) + int(snap.get("completion_tokens", 0))
+            sub_toks = int(snap.get("subagent_tokens", 0))
+            summary_data = {
+                "version": LOG_VERSION,
+                "plan_event": "session_summary",
+                "status": status,
+                "steps": steps,
+                "parent_tokens": parent_toks,
+                "prompt_tokens": int(snap.get("prompt_tokens", 0)),
+                "completion_tokens": int(snap.get("completion_tokens", 0)),
+                "subagent_tokens": sub_toks,
+                "stalls": int(snap.get("stalls", 0)),
+                "breaker": int(snap.get("circuit_open", 0)),
+                "elapsed_s": elapsed_run,
+            }
+            ctx.logger.log(
+                "system",
+                "session_summary",
+                f"Підсумок сесії ({status})",
+                f"steps={steps}, parent_tokens={parent_toks}, subagent_tokens={sub_toks}, elapsed={elapsed_run}s",
+                data=summary_data,
+            )
 
         return {
             "status": status,
@@ -813,3 +859,35 @@ class Orchestrator:
             "plan": plan_root.to_dict() if plan_root else None,
             "events": list(ctx.logger.events),
         }
+
+
+def aggregate_session_summaries(log_path_or_events: str | Path | list[dict[str, Any]]) -> dict[str, Any]:
+    """Aggregate multiple `session_summary` records from a JSONL log or event list."""
+    if isinstance(log_path_or_events, list):
+        events = log_path_or_events
+    else:
+        events = JsonlLogger.read_migrated(log_path_or_events)
+
+    agg = {
+        "sessions": 0,
+        "steps": 0,
+        "parent_tokens": 0,
+        "subagent_tokens": 0,
+        "stalls": 0,
+        "breaker": 0,
+        "elapsed_s": 0.0,
+    }
+    for ev in events:
+        if ev.get("kind") != "session_summary":
+            continue
+        data = ev.get("data") or {}
+        if data.get("plan_event") != "session_summary":
+            continue
+        agg["sessions"] += 1
+        agg["steps"] += int(data.get("steps", 0) or 0)
+        agg["parent_tokens"] += int(data.get("parent_tokens", 0) or 0)
+        agg["subagent_tokens"] += int(data.get("subagent_tokens", 0) or 0)
+        agg["stalls"] += int(data.get("stalls", 0) or 0)
+        agg["breaker"] += int(data.get("breaker", 0) or 0)
+        agg["elapsed_s"] = round(agg["elapsed_s"] + float(data.get("elapsed_s", 0.0) or 0.0), 3)
+    return agg

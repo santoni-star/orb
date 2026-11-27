@@ -75,6 +75,7 @@ SLASH_COMMANDS: list[tuple[str, str]] = [
     ("/weather", "демо: погода з allowlist"),
     ("/stall", "демо: спрацювання stall-детектора"),
     ("/verbose", "увімкнути/вимкнути повний системний лог"),
+    ("/stat", "статистика задачі, субагентів, плагінів та JSONL"),
     ("/web", "відкрити веб-інтерфейс у браузері"),
     ("/help", "показати довідку"),
     ("/quit", "вийти з ORB"),
@@ -224,6 +225,48 @@ def read_command_line(prompt_text: str, history: list[str], dock_row: int) -> st
             cursor += 1
 
         _redraw()
+
+
+def format_stat_lines(
+    log_path: Path,
+    metrics: dict[str, int],
+    last_elapsed_s: float = 0.0,
+) -> list[str]:
+    """Build the 4-line /stat summary for the dock: main, subagents, plugins, JSONL totals."""
+    from harness import JsonlLogger, aggregate_session_summaries
+
+    events = JsonlLogger.read_migrated(log_path) if log_path.exists() else []
+    agg = aggregate_session_summaries(events)
+
+    # Line 1: Main task
+    steps = int(metrics.get("steps", 0))
+    p_tok = int(metrics.get("prompt_tokens", 0))
+    c_tok = int(metrics.get("completion_tokens", 0))
+    line1 = f"1. Задача    : steps={steps}, prompt={p_tok}, completion={c_tok}, час={last_elapsed_s:.1f}s"
+
+    # Line 2: Subagents
+    sub_calls = int(metrics.get("subagent_calls", 0))
+    sub_toks = int(metrics.get("subagent_tokens", 0))
+    sub_ok = int(metrics.get("subagent_within_limit", 0))
+    line2 = f"2. Субагенти : викликів={sub_calls}, токени={sub_toks}, в ліміті(<=5k)={sub_ok}/{sub_calls}"
+
+    # Line 3: Plugins (top failing tool + stalls)
+    err_counts: dict[str, int] = {}
+    for ev in events:
+        if ev.get("kind") == "tool_error":
+            name = str(ev.get("title", "unknown"))
+            err_counts[name] = err_counts.get(name, 0) + 1
+    top_err = max(err_counts.items(), key=lambda kv: kv[1])[0] if err_counts else "—"
+    stalls = int(metrics.get("stalls", 0)) + agg.get("stalls", 0)
+    line3 = f"3. Плагіни   : часті падіння={top_err} ({err_counts.get(top_err, 0)}), stall-и={stalls}"
+
+    # Line 4: JSONL session totals
+    total_tok = agg["parent_tokens"] + agg["subagent_tokens"]
+    line4 = (
+        f"4. JSONL     : сесій={agg['sessions']}, подій={len(events)}, "
+        f"кроків={agg['steps']}, всього токенів={total_tok}"
+    )
+    return [line1, line2, line3, line4]
 
 
 def _term_size() -> tuple[int, int]:
@@ -537,6 +580,8 @@ def run_tui() -> None:
     last_prompt_tokens = 0
     total_prompt_tokens = 0
     total_completion_tokens = 0
+    last_elapsed_s = 0.0
+    session_metrics: dict[str, int] = {}
 
     print("\033[2J\033[H", end="")
     _setup_scroll_region()
@@ -582,6 +627,10 @@ def run_tui() -> None:
                 if line == "/verbose":
                     verbose = not verbose
                     print(f"verbose = {'on' if verbose else 'off'}")
+                    continue
+                if line == "/stat":
+                    stat_lines = format_stat_lines(log_path, session_metrics, last_elapsed_s=last_elapsed_s)
+                    _render_block(stat_lines, bg=BG_USER, fg=FG_TEXT, bold_first=False)
                     continue
                 if line == "/provider":
                     configure_provider(cfg)
@@ -680,8 +729,10 @@ def run_tui() -> None:
                     spinner.stop()
                     elapsed_total = time.monotonic() - t_start
                     last_steps = res.get("steps", 0)
+                    last_elapsed_s = elapsed_total
                     last_tokens = print_events(res, verbose=verbose, elapsed_s=elapsed_total)
                     metrics = res.get("metrics") or {}
+                    session_metrics = dict(metrics)
                     last_prompt_tokens = int(metrics.get("last_prompt_tokens", 0) or 0)
                     total_prompt_tokens += int(metrics.get("prompt_tokens", 0) or 0)
                     total_completion_tokens += int(metrics.get("completion_tokens", 0) or 0)
