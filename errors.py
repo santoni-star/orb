@@ -25,3 +25,7 @@ class FileLockError(ObertInvariantError):
 
 class SubagentFormatError(ObertInvariantError):
     """Raised when a subagent result is missing required fields (status, result, files_touched)."""
+
+
+class WeakValidationRulesError(ObertInvariantError):
+    """Raised when generated validation_rules are empty or fail the second-pass review."""

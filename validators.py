@@ -271,3 +271,84 @@ class BehavioralValidator:
                 results.append(CheckResult(True, name, f"{''.join(seq)} -> {output}"))
 
         return all(r.ok for r in results), results
+
+
+def _select_nodes(dom: DOMNode, selector: str) -> list[DOMNode]:
+    """Minimal CSS selector matcher for #id, .class, [attr=val], or tag."""
+    sel = selector.strip()
+    if sel.startswith("#"):
+        node = dom.get_by_id(sel[1:])
+        return [node] if node is not None else []
+    if sel.startswith("."):
+        cls = sel[1:]
+        return dom.find_all(lambda n: cls in n.attrs.get("class", "").split())
+    if sel.startswith("[") and sel.endswith("]") and "=" in sel:
+        attr, val = sel[1:-1].split("=", 1)
+        val = val.strip("\"'")
+        return dom.find_all(lambda n: n.attrs.get(attr.strip()) == val)
+    return dom.find_all(lambda n: n.tag == sel.lower())
+
+
+class RuleValidator:
+    """Evaluates dynamic validation_rules (`exists`, `contains`, `equals`, `click_equals`) against a file."""
+
+    def __init__(self, path: str | Path, rules: list[dict[str, Any]]) -> None:
+        self.path = Path(path)
+        self.rules = rules
+
+    def validate(self) -> tuple[bool, list[CheckResult]]:
+        if not self.path.exists():
+            return False, [CheckResult(False, "file_exists", f"файл не знайдено: {self.path}")]
+        html = self.path.read_text(encoding="utf-8")
+        dom = parse_dom(html)
+        bv = BehavioralValidator(self.path)
+        results: list[CheckResult] = []
+
+        for rule in self.rules:
+            rtype = str(rule.get("type", ""))
+            target = str(rule.get("target", ""))
+            expected = rule.get("expected", "")
+            label = f"{rtype}:{target}"
+
+            if rtype == "exists":
+                matches = _select_nodes(dom, target)
+                if matches:
+                    results.append(CheckResult(True, label, f"елемент '{target}' знайдено"))
+                else:
+                    results.append(
+                        CheckResult(False, label, f"Fail {rtype}({target}): очікувалось {expected or 'наявність'}, отримано відсутній")
+                    )
+            elif rtype == "contains":
+                matches = _select_nodes(dom, target) if target else []
+                haystack = " ".join(m.text for m in matches) if matches else html
+                exp_str = str(expected)
+                if exp_str in haystack:
+                    results.append(CheckResult(True, label, f"містить '{exp_str}'"))
+                else:
+                    results.append(
+                        CheckResult(False, label, f"Fail {rtype}({target}): очікувалось {exp_str!r}, отримано {haystack[:80]!r}")
+                    )
+            elif rtype == "equals":
+                matches = _select_nodes(dom, target)
+                actual = matches[0].text.strip() if matches else None
+                exp_str = str(expected)
+                if actual == exp_str:
+                    results.append(CheckResult(True, label, f"значення '{actual}'"))
+                else:
+                    results.append(
+                        CheckResult(False, label, f"Fail {rtype}({target}): очікувалось {exp_str!r}, отримано {actual!r}")
+                    )
+            elif rtype == "click_equals":
+                seq = target if isinstance(rule.get("target"), list) else [s.strip() for s in target.split(",") if s.strip()]
+                ok, actual = bv.emulate_clicks(seq)
+                exp_str = str(expected)
+                if ok and actual == exp_str:
+                    results.append(CheckResult(True, label, f"{''.join(seq)} -> {actual}"))
+                else:
+                    results.append(
+                        CheckResult(False, label, f"Fail {rtype}({target}): очікувалось {exp_str!r}, отримано {actual!r}")
+                    )
+            else:
+                results.append(CheckResult(False, label, f"Fail {rtype}({target}): невідомий тип правила"))
+
+        return all(r.ok for r in results), results

@@ -936,7 +936,7 @@ class TestFileLocksStage3(unittest.TestCase):
 
 
 class TestStatAndSummaryStage4_5(unittest.TestCase):
-    def test_stat_returns_4_lines(self) -> None:
+    def test_stat_returns_5_lines(self) -> None:
         from tui import format_stat_lines
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "stat.jsonl"
@@ -946,11 +946,12 @@ class TestStatAndSummaryStage4_5(unittest.TestCase):
                 "calc", plugins_dir=PLUGINS_DIR, validate_path="index.html", validate_profile="calculator"
             )
             lines = format_stat_lines(log, ctx.metrics.snapshot(), last_elapsed_s=1.2)
-            self.assertEqual(len(lines), 4)
+            self.assertEqual(len(lines), 5)
             self.assertIn("Задача", lines[0])
             self.assertIn("Субагенти", lines[1])
             self.assertIn("Плагіни", lines[2])
             self.assertIn("JSONL", lines[3])
+            self.assertIn("Правила", lines[4])
 
     def test_session_summary_written_and_aggregated(self) -> None:
         from harness import LOG_VERSION, aggregate_session_summaries
@@ -971,6 +972,100 @@ class TestStatAndSummaryStage4_5(unittest.TestCase):
             agg = aggregate_session_summaries(log)
             self.assertEqual(agg["sessions"], 2)
             self.assertEqual(agg["steps"], 8)
+
+
+class TestDynamicValidationRules(unittest.TestCase):
+    def test_dynamic_rules_pass_on_valid_html(self) -> None:
+        from plan_tree import PlanNode
+        with tempfile.TemporaryDirectory() as tmp:
+            root = PlanNode(
+                id="root",
+                title="Calc",
+                status="in_progress",
+                validation_rules=[
+                    {"type": "exists", "target": "#d", "expected": "true"},
+                    {"type": "contains", "target": "title", "expected": "Калькулятор"},
+                    {"type": "equals", "target": "#d", "expected": "0"},
+                    {"type": "click_equals", "target": "7,+,5,=", "expected": "12"},
+                ],
+            )
+            ctx = Context(workdir=Path(tmp), mcp_servers={})
+            h = Harness(ctx)
+
+            def adapter(_p: dict) -> dict:
+                return {"action": "tool_call", "tool": "write", "args": {"path": "calc.html", "content": calculator_page(seven=True)}}
+
+            res = Orchestrator(h, adapter, max_steps=3).run("calc", plugins_dir=PLUGINS_DIR, plan_root=root)
+            self.assertEqual(res["status"], "done")
+            self.assertEqual(res["metrics"]["rules_generated"], 4)
+            self.assertEqual(res["metrics"]["rules_passed"], 4)
+
+    def test_dynamic_rules_fail_on_invalid_html_with_details(self) -> None:
+        from plan_tree import PlanNode
+        with tempfile.TemporaryDirectory() as tmp:
+            root = PlanNode(
+                id="root",
+                title="Calc",
+                status="in_progress",
+                validation_rules=[
+                    {"type": "equals", "target": "#d", "expected": "999"},
+                    {"type": "click_equals", "target": "7,+,5,=", "expected": "12"},
+                ],
+            )
+            ctx = Context(workdir=Path(tmp), mcp_servers={})
+            h = Harness(ctx)
+            step = {"n": 0}
+
+            def adapter(_p: dict) -> dict:
+                step["n"] += 1
+                if step["n"] == 1:
+                    return {"action": "tool_call", "tool": "write", "args": {"path": "bad.html", "content": calculator_page(seven=False)}}
+                return {"action": "done"}
+
+            res = Orchestrator(h, adapter, max_steps=2).run("calc", plugins_dir=PLUGINS_DIR, plan_root=root)
+            self.assertIn("очікувалось", res["report"])
+            self.assertIn("отримано", res["report"])
+            self.assertEqual(res["metrics"]["checks_failed"], 1)
+
+    def test_second_pass_rejects_empty_or_weak_rules(self) -> None:
+        from plan_tree import PlanNode
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "weak.jsonl"
+            root = PlanNode(id="root", title="EmptyRules", status="in_progress", validation_rules=[])
+            ctx = Context(workdir=Path(tmp), mcp_servers={}, logger=JsonlLogger(log))
+            h = Harness(ctx)
+
+            def adapter(_p: dict) -> dict:
+                return {"action": "tool_call", "tool": "write", "args": {"path": "a.html", "content": "<h1>hi</h1>"}}
+
+            res = Orchestrator(h, adapter, max_steps=1).run(
+                "page", plugins_dir=PLUGINS_DIR, plan_root=root, review_rules=True
+            )
+            self.assertEqual(res["plan"]["status"], "failed")
+            self.assertEqual(res["metrics"]["rules_rejected"], 1)
+            events = JsonlLogger.read_migrated(log)
+            self.assertTrue(any(e["kind"] == "validation_rule_event" and (e.get("data") or {}).get("tag") == "weak_rules" for e in events))
+
+    def test_session_summary_tracks_validation_rule_events(self) -> None:
+        from harness import aggregate_session_summaries
+        from plan_tree import PlanNode
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "rules_sum.jsonl"
+            root = PlanNode(
+                id="root",
+                title="Page",
+                status="in_progress",
+                validation_rules=[{"type": "contains", "target": "h1", "expected": "Hello"}],
+            )
+            ctx = Context(workdir=Path(tmp), mcp_servers={}, logger=JsonlLogger(log))
+            h = Harness(ctx)
+            Orchestrator(h, lambda _p: {"action": "tool_call", "tool": "write", "args": {"path": "p.html", "content": "<h1>Hello</h1>"}}, max_steps=2).run(
+                "page", plugins_dir=PLUGINS_DIR, plan_root=root
+            )
+            agg = aggregate_session_summaries(log)
+            self.assertEqual(agg["rules_generated"], 1)
+            self.assertEqual(agg["rules_passed"], 1)
+            self.assertEqual(agg["rules_rejected"], 0)
 
 
 if __name__ == "__main__":

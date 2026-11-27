@@ -266,7 +266,13 @@ def format_stat_lines(
         f"4. JSONL     : сесій={agg['sessions']}, подій={len(events)}, "
         f"кроків={agg['steps']}, всього токенів={total_tok}"
     )
-    return [line1, line2, line3, line4]
+
+    # Line 5: Validation rules stats
+    r_gen = int(metrics.get("rules_generated", 0)) or agg["rules_generated"]
+    r_pass = int(metrics.get("rules_passed", 0)) or agg["rules_passed"]
+    r_rej = int(metrics.get("rules_rejected", 0)) or agg["rules_rejected"]
+    line5 = f"5. Правила   : згенеровано={r_gen}, пройшло={r_pass}, відхилено(weak_rules)={r_rej}"
+    return [line1, line2, line3, line4, line5]
 
 
 def _term_size() -> tuple[int, int]:

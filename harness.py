@@ -538,11 +538,13 @@ class Orchestrator:
         plan_root: PlanNode | None = None,
         use_plan: bool = False,
         resume_from: str | Path | None = None,
+        review_rules: bool = False,
     ) -> dict[str, Any]:
         ctx = self.harness.ctx
         status = "running"
         steps = 0
         report = ""
+        reviewed_rule_nodes: set[str] = set()
 
         if resume_from is not None:
             restored_root, _, flat_steps = PlanMigrator.from_jsonl(resume_from)
@@ -776,21 +778,94 @@ class Orchestrator:
                     "report": report,
                 })
 
-                # Run structural + behavioral validators if target path is HTML and check service is loaded
+                # Run dynamic validation_rules (if active node has them) or HTML validator
+                node_rules = active_node.validation_rules if (active_node is not None and active_node.validation_rules) else None
                 target_to_check = validate_path or (
                     tool_args.get("path") if tool_name in ("write", "edit") else None
                 )
                 is_html = bool(target_to_check and str(target_to_check).lower().endswith((".html", ".htm")))
-                if is_html and "check" in ctx.services and ctx.resolve_path(target_to_check).exists():
+                should_check = bool(
+                    target_to_check
+                    and "check" in ctx.services
+                    and ctx.resolve_path(target_to_check).exists()
+                    and (node_rules is not None or review_rules or is_html)
+                )
+                if should_check:
+                    # Second pass: verify rules aren't a stub/empty before first validator run
+                    if (review_rules or node_rules is not None) and active_node is not None and active_node.id not in reviewed_rule_nodes:
+                        rules_to_review = list(active_node.validation_rules)
+                        if not rules_to_review:
+                            ctx.metrics.inc("rules_rejected")
+                            step_ok = False
+                            report = "weak_rules: порожній список правил валідації"
+                            ctx.logger.log(
+                                "system",
+                                "validation_rule_event",
+                                "weak_rules",
+                                report,
+                                data={"rule": None, "passed": False, "detail": report, "tag": "weak_rules"},
+                            )
+                            old = active_node.status
+                            active_node.set_status("failed")
+                            self._log_plan_event(
+                                ctx, "status", f"{active_node.id} -> failed (weak_rules)", report,
+                                node_id=active_node.id, **{"from": old, "to": "failed"}, tag="weak_rules", error=report,
+                            )
+                            continue
+                        if review_rules:
+                            review_payload = {
+                                "action_request": "review_validation_rules",
+                                "question": "Чи цей список правил щось відсікає від невалідного HTML?",
+                                "node": {"id": active_node.id, "title": active_node.title},
+                                "validation_rules": rules_to_review,
+                            }
+                            review_res = self.model_adapter(review_payload)
+                            accepted = review_res.get("accept", True)
+                            if accepted is False or review_res.get("reject_weak") is True:
+                                ctx.metrics.inc("rules_rejected", len(rules_to_review))
+                                step_ok = False
+                                report = str(review_res.get("reason") or "weak_rules: правила відхилено на другому проході")
+                                ctx.logger.log(
+                                    "system",
+                                    "validation_rule_event",
+                                    "weak_rules",
+                                    report,
+                                    data={"rule": rules_to_review, "passed": False, "detail": report, "tag": "weak_rules"},
+                                )
+                                old = active_node.status
+                                active_node.set_status("failed")
+                                self._log_plan_event(
+                                    ctx, "status", f"{active_node.id} -> failed (weak_rules)", report,
+                                    node_id=active_node.id, **{"from": old, "to": "failed"}, tag="weak_rules", error=report,
+                                )
+                                continue
+                        reviewed_rule_nodes.add(active_node.id)
+
                     check_wrapped = safe_execute(tag="task", logger_getter=lambda *a, **kw: ctx.logger)(
                         ctx.services["check"]
                     )
-                    check_res = check_wrapped(path=target_to_check, profile=validate_profile)
+                    check_res = check_wrapped(path=target_to_check, rules=node_rules, profile=validate_profile)
                     if check_res["ok"]:
                         details = check_res["result"]
                         report = details["summary"]
                         step_ok = step_ok and bool(details["ok"])
                         ctx.metrics.inc("checks_passed" if details["ok"] else "checks_failed")
+                        for idx_r, r_item in enumerate(details.get("details") or []):
+                            rule_obj = (
+                                node_rules[idx_r]
+                                if (node_rules and idx_r < len(node_rules))
+                                else {"type": r_item["name"], "target": target_to_check}
+                            )
+                            ctx.metrics.inc("rules_generated")
+                            if r_item["ok"]:
+                                ctx.metrics.inc("rules_passed")
+                            ctx.logger.log(
+                                "task",
+                                "validation_rule_event",
+                                r_item["name"],
+                                r_item["detail"],
+                                data={"rule": rule_obj, "passed": bool(r_item["ok"]), "detail": r_item["detail"]},
+                            )
                         ctx.logger.log(
                             "task",
                             "check",
@@ -837,6 +912,9 @@ class Orchestrator:
                 "subagent_tokens": sub_toks,
                 "stalls": int(snap.get("stalls", 0)),
                 "breaker": int(snap.get("circuit_open", 0)),
+                "rules_generated": int(snap.get("rules_generated", 0)),
+                "rules_passed": int(snap.get("rules_passed", 0)),
+                "rules_rejected": int(snap.get("rules_rejected", 0)),
                 "elapsed_s": elapsed_run,
             }
             ctx.logger.log(
@@ -875,6 +953,9 @@ def aggregate_session_summaries(log_path_or_events: str | Path | list[dict[str, 
         "subagent_tokens": 0,
         "stalls": 0,
         "breaker": 0,
+        "rules_generated": 0,
+        "rules_passed": 0,
+        "rules_rejected": 0,
         "elapsed_s": 0.0,
     }
     for ev in events:
@@ -889,5 +970,8 @@ def aggregate_session_summaries(log_path_or_events: str | Path | list[dict[str, 
         agg["subagent_tokens"] += int(data.get("subagent_tokens", 0) or 0)
         agg["stalls"] += int(data.get("stalls", 0) or 0)
         agg["breaker"] += int(data.get("breaker", 0) or 0)
+        agg["rules_generated"] += int(data.get("rules_generated", 0) or 0)
+        agg["rules_passed"] += int(data.get("rules_passed", 0) or 0)
+        agg["rules_rejected"] += int(data.get("rules_rejected", 0) or 0)
         agg["elapsed_s"] = round(agg["elapsed_s"] + float(data.get("elapsed_s", 0.0) or 0.0), 3)
     return agg

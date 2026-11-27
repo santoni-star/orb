@@ -8,6 +8,31 @@ from pathlib import Path
 from typing import Any
 
 VALID_STATUSES = ("pending", "in_progress", "done", "failed")
+VALID_RULE_TYPES = ("exists", "contains", "equals", "click_equals")
+
+
+@dataclass
+class ValidationRule:
+    """Dynamic validation rule attached to a PlanNode."""
+
+    type: str
+    target: str
+    expected: Any = ""
+
+    def __post_init__(self) -> None:
+        if self.type not in VALID_RULE_TYPES:
+            raise ValueError(f"Invalid rule type: {self.type!r}. Expected one of {VALID_RULE_TYPES}.")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"type": self.type, "target": self.target, "expected": self.expected}
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "ValidationRule":
+        return cls(
+            type=str(data["type"]),
+            target=str(data["target"]),
+            expected=data.get("expected", ""),
+        )
 
 
 @dataclass
@@ -19,10 +44,12 @@ class PlanNode:
     description: str = ""
     status: str = "pending"
     children: list["PlanNode"] = field(default_factory=list)
+    validation_rules: list[dict[str, Any]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if self.status not in VALID_STATUSES:
             raise ValueError(f"Invalid PlanNode status: {self.status!r}. Expected one of {VALID_STATUSES}.")
+        self.validation_rules = [ValidationRule.from_dict(r).to_dict() for r in self.validation_rules]
 
     def set_status(self, new_status: str) -> None:
         if new_status not in VALID_STATUSES:
@@ -89,6 +116,7 @@ class PlanNode:
                 "title": n.title,
                 "description": n.description,
                 "status": n.status,
+                **({"validation_rules": list(n.validation_rules)} if n.validation_rules else {}),
             }
             for n in chain
         ]
@@ -127,6 +155,7 @@ class PlanNode:
             "title": self.title,
             "description": self.description,
             "status": self.status,
+            "validation_rules": list(self.validation_rules),
             "children": [c.to_dict() for c in self.children],
         }
 
@@ -139,6 +168,7 @@ class PlanNode:
             description=str(data.get("description", "")),
             status=str(data.get("status", "pending")),
             children=children,
+            validation_rules=list(data.get("validation_rules") or []),
         )
 
 
@@ -185,6 +215,8 @@ class PlanMigrator:
                         node.description = str(data["description"])
                     if "children" in data:
                         node.children = [PlanNode.from_dict(c) for c in data["children"]]
+                    if "validation_rules" in data:
+                        node.validation_rules = [ValidationRule.from_dict(r).to_dict() for r in data["validation_rules"]]
                     node.set_status(str(data.get("to", "pending")))
             elif pe == "compact_branch" and root is not None:
                 node = root.find(str(data["node_id"]))
