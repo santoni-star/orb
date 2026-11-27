@@ -63,8 +63,8 @@ BG_TOOL_ERR = "\033[48;2;48;20;24m"
 
 
 def _term_size() -> tuple[int, int]:
-    size = shutil.get_terminal_size((100, 30))
-    return max(60, size.columns), max(12, size.lines)
+    size = shutil.get_terminal_size((80, 24))
+    return max(20, size.columns), max(10, size.lines)
 
 
 def _term_width() -> int:
@@ -219,14 +219,23 @@ class _HermesSpinner:
 
     def _loop(self) -> None:
         idx = 0
-        width = _term_width()
         while not self._stop.is_set():
+            width, _ = _term_size()
             elapsed = int(time.monotonic() - self._t0)
             frame = self.FRAMES[idx % len(self.FRAMES)]
             face = self.FACES[(idx // 8) % len(self.FACES)]
-            text = f"── {frame} {face} {self.label} · {elapsed}s "
-            tail = "─" * max(4, width - len(text))
-            print(f"\r\033[K{FG_AMBER}{frame}{RESET} {FG_THINK}{face} {self.label} · {FG_AMBER}{elapsed}s{RESET} {FG_MUTED}{tail}{RESET}", end="", flush=True)
+            core = f"{frame} {face} {self.label} · {elapsed}s"
+            max_vis = max(10, width - 1)
+            if len(core) >= max_vis:
+                line = core[:max_vis]
+                print(f"\r\033[2K{FG_AMBER}{line}{RESET}", end="", flush=True)
+            else:
+                tail = "─" * max(0, max_vis - len(core) - 1)
+                print(
+                    f"\r\033[2K{FG_AMBER}{frame}{RESET} {FG_THINK}{face} {self.label} · {FG_AMBER}{elapsed}s{RESET} {FG_MUTED}{tail}{RESET}",
+                    end="",
+                    flush=True,
+                )
             idx += 1
             self._stop.wait(0.12)
 
@@ -234,7 +243,7 @@ class _HermesSpinner:
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=0.5)
-        print("\r\033[K", end="", flush=True)
+        print("\r\033[2K", end="", flush=True)
 
 
 def _format_tool_header(tool_name: str, raw_args: str) -> str:
