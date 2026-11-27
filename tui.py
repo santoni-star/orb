@@ -273,8 +273,10 @@ def format_stat_lines(
     r_rej = int(metrics.get("rules_rejected", 0)) or agg["rules_rejected"]
     line5 = f"5. Правила   : згенеровано={r_gen}, пройшло={r_pass}, відхилено(weak_rules)={r_rej}"
 
-    # Line 6: Blind writes and node analyses
-    bw = int(metrics.get("blind_writes", 0)) or agg["blind_writes"]
+    # Line 6: Blind writes (AdmittingError raised for `write`, derived from the log) and node analyses
+    from harness import count_blind_writes
+
+    bw = count_blind_writes(events)
     na = int(metrics.get("node_analyses", 0)) or agg["node_analyses"]
     line6 = f"6. Гігієна   : blind_writes={bw}, node_analyses={na}"
 

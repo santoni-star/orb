@@ -1095,29 +1095,57 @@ class TestSelfCorrectionStage(unittest.TestCase):
             self.assertIn("tx-form", d["fix_instruction"])
             self.assertIn("edit", d["fix_instruction"])
 
-    def test_blind_write_error_on_second_write_without_edit(self) -> None:
+    def test_admitting_error_on_write_with_active_rules(self) -> None:
+        """Former BlindWriteError scenario: a second write while failed rules are active -> AdmittingError."""
         from plan_tree import PlanNode
         with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "adm_write.jsonl"
             root = PlanNode(
                 id="root",
                 title="Page",
                 status="in_progress",
                 validation_rules=[{"type": "exists", "target": "#tx-form", "expected": "true"}],
             )
-            ctx = Context(workdir=Path(tmp), mcp_servers={})
+            ctx = Context(workdir=Path(tmp), mcp_servers={}, logger=JsonlLogger(log))
             h = Harness(ctx)
             step = {"n": 0}
+            seen = {}
 
             def adapter(p: dict) -> dict:
                 step["n"] += 1
                 if step["n"] in (1, 2):
-                    # Second blind write without edit must be blocked with BlindWriteError
+                    # 2nd write never mentions the failed id -> AdmittingError (no separate BlindWriteError type)
                     return {"action": "tool_call", "tool": "write", "args": {"path": "a.html", "content": f"<div>{step['n']}</div>"}}
-                self.assertIn("BlindWriteError", p["report"])
+                seen["report"] = p["report"]
                 return {"action": "done"}
 
             res = Orchestrator(h, adapter, max_steps=4, stall_threshold=5).run("page", plugins_dir=PLUGINS_DIR, plan_root=root)
+            self.assertIn("AdmittingError", seen["report"])
+            self.assertIn("активні правила", seen["report"])
+            self.assertIn("exists:#tx-form", seen["report"])
+            self.assertNotIn("BlindWrite", seen["report"])
+            # blind_writes is derived from AdmittingError events raised for `write`, not a separate counter
             self.assertEqual(res["metrics"]["blind_writes"], 1)
+            self.assertNotIn("blind_writes", ctx.metrics.snapshot())
+            events = JsonlLogger.read_migrated(log)
+            from harness import count_blind_writes
+            self.assertEqual(count_blind_writes(events), 1)
+            summary = [e for e in events if e["kind"] == "session_summary"][-1]
+            self.assertEqual(summary["data"]["blind_writes"], 1)
+
+    def test_blindwriteerror_type_removed(self) -> None:
+        import errors
+        self.assertFalse(hasattr(errors, "BlindWriteError"))
+        self.assertTrue(hasattr(errors, "AdmittingError"))
+
+    def test_read_is_allowed_while_rules_are_admitted(self) -> None:
+        from harness import AdmittedToolCall
+        gate = AdmittedToolCall()
+        gate.admit([{"rule": {"type": "exists", "target": "#tx-form", "expected": "true"}}], step=1)
+        resolved, err = gate.check_and_resolve("read", {"path": "anything.html"}, step=2, tool_call_id="tc_2")
+        self.assertEqual((resolved, err), ([], None))
+        _, err_write = gate.check_and_resolve("write", {"path": "a.html", "content": "x"}, step=3, tool_call_id="tc_3")
+        self.assertIn("AdmittingError: активні правила: exists:#tx-form, зроби edit з посиланням на id", err_write)
 
     def test_node_analysis_logged_after_max_retries(self) -> None:
         from plan_tree import PlanNode
@@ -1347,6 +1375,75 @@ class TestAdmittedToolCallStage(unittest.TestCase):
             self.assertEqual(agg["rules_generated"], 1)
             self.assertEqual(agg["rules_passed"], 1)
             self.assertEqual(agg["rules_rejected"], 0)
+
+
+class TestHarnessHardening(unittest.TestCase):
+    def test_orchestrator_retries_transient_adapter_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = Context(workdir=Path(tmp), mcp_servers={})
+            h = Harness(ctx)
+            calls = {"n": 0}
+
+            def flaky(_p: dict) -> dict:
+                calls["n"] += 1
+                if calls["n"] < 3:
+                    raise RuntimeError("timeout")
+                return {"action": "done", "summary": "ok"}
+
+            import harness as harness_mod
+            orig_sleep = harness_mod.time.sleep
+            harness_mod.time.sleep = lambda _s: None
+            try:
+                res = Orchestrator(h, flaky, max_steps=3, adapter_retries=2).run("t", plugins_dir=PLUGINS_DIR)
+            finally:
+                harness_mod.time.sleep = orig_sleep
+            self.assertEqual(res["status"], "done")
+            self.assertEqual(res["metrics"]["adapter_retries"], 2)
+
+    def test_adapter_maps_plan_tools_and_keeps_single_tool_call(self) -> None:
+        adapter = OpenAICompatibleAdapter(ProviderConfig(api_key="sk-test"))
+        payload = adapter.build_payload({
+            "task": "t",
+            "tools": ["read"],
+            "plan": {"current": {"id": "root"}, "path": [], "siblings": []},
+        })
+        names = [t["function"]["name"] for t in payload["tools"]]
+        self.assertIn("plan_tree", names)
+        self.assertIn("rewrite_node", names)
+
+        res = adapter.parse_response({
+            "choices": [{"message": {"tool_calls": [
+                {"id": "c1", "function": {"name": "plan_tree", "arguments": '{"children": [{"id": "n1", "title": "A"}]}'}},
+                {"id": "c2", "function": {"name": "read", "arguments": "{}"}},
+            ]}}],
+        })
+        self.assertEqual(res["action"], "plan")
+        self.assertEqual(res["children"][0]["id"], "n1")
+        # only the executed call stays in history, so every tool_call id gets a reply
+        self.assertEqual(len(adapter._messages[-1]["tool_calls"]), 1)
+
+        bad = adapter.parse_response({
+            "choices": [{"message": {"tool_calls": [{"id": "c3", "function": {"name": "write", "arguments": "{not json"}}]}}],
+        })
+        self.assertEqual(bad["args"], {})
+
+    def test_adapter_action_requests_are_stateless_one_shots(self) -> None:
+        adapter = OpenAICompatibleAdapter(ProviderConfig(api_key="sk-test"))
+        adapter._messages = [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
+        sent = []
+
+        def fake_post(payload: dict) -> dict:
+            sent.append(payload)
+            return {"choices": [{"message": {"content": '{"accept": false, "reason": "заглушка"}'}}], "usage": {"total_tokens": 7}}
+
+        adapter._post = fake_post  # type: ignore[method-assign]
+        review = adapter({"action_request": "review_validation_rules", "node": {"id": "n"}, "validation_rules": [{"type": "exists", "target": "body"}]})
+        self.assertIs(review["accept"], False)
+        self.assertEqual(review["reason"], "заглушка")
+        analysis = adapter({"action_request": "node_analysis", "node": {"id": "n"}, "failed_rules": [], "history": []})
+        self.assertIn("analysis", analysis)
+        self.assertEqual(len(adapter._messages), 2)  # main conversation untouched
+        self.assertEqual(len(sent), 2)
 
 
 if __name__ == "__main__":

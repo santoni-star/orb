@@ -23,7 +23,6 @@ from typing import Any, Callable, Protocol, runtime_checkable
 from errors import (
     AdmittingError,
     BackupMissingError,
-    BlindWriteError,
     EditWithoutReadError,
     FileLockError,
     SubagentFormatError,
@@ -493,6 +492,18 @@ class Harness:
         return torn_down
 
 
+def count_blind_writes(events: list[dict[str, Any]]) -> int:
+    """Blind writes = AdmittingError events raised for a `write` call (derived from the log, no separate counter)."""
+    total = 0
+    for ev in events:
+        if ev.get("kind") != "tool_error":
+            continue
+        data = ev.get("data") or {}
+        if data.get("error_type") == "AdmittingError" and data.get("tool") == "write":
+            total += 1
+    return total
+
+
 class AdmittedToolCall:
     """Gates tool calls when failed validation rules are active/admitted."""
 
@@ -538,6 +549,9 @@ class AdmittedToolCall:
         if not self.active_rules:
             return [], None
 
+        if tool_name == "read":
+            return [], None  # preparatory step: `edit` requires a prior `read`
+
         args_blob = json.dumps(tool_args, ensure_ascii=False)
         if tool_name != "edit":
             mentions_any = any(
@@ -546,7 +560,8 @@ class AdmittedToolCall:
                 for tok in self._tokens_for_rule(entry)
             )
             if not mentions_any:
-                return [], "AdmittingError: цей виклик не адресований до failed правила"
+                ids = ", ".join(str(e.get("rule_id")) for e in self.active_rules)
+                return [], f"AdmittingError: активні правила: {ids}, зроби edit з посиланням на id"
             return [], None
 
         resolved: list[dict[str, Any]] = []
@@ -588,7 +603,9 @@ class Orchestrator:
         duplicate_threshold: int = 4,
         circuit_threshold: int = 3,
         max_chars: int = 8000,
+        adapter_retries: int = 2,
     ) -> None:
+        self.adapter_retries = max(0, adapter_retries)
         self.harness = harness
         self.model_adapter = model_adapter
         self.max_steps = max_steps
@@ -670,9 +687,46 @@ class Orchestrator:
         report = ""
         reviewed_rule_nodes: set[str] = set()
         node_failures: dict[str, int] = {}
-        unaddressed_failed_paths: set[str] = set()
         pending_fixes: list[dict[str, Any]] = []
         admitted = AdmittedToolCall()
+
+        def analyze_and_skip(node: PlanNode, failure_text: str) -> None:
+            """After max_node_retries: ask the model why the node failed, log node_analysis, skip the node."""
+            analysis_payload = {
+                "action_request": "node_analysis",
+                "prompt": "вузол не вдався, ось failed rules і історія спроб, чому?",
+                "node": node.to_dict(),
+                "failed_rules": list(pending_fixes),
+                "history": list(ctx.history[-5:]),
+            }
+            try:
+                a_res = self.model_adapter(analysis_payload)
+                analysis_text = str(
+                    a_res.get("analysis") or a_res.get("summary") or a_res.get("result") or failure_text
+                )
+            except Exception:
+                analysis_text = failure_text
+            ctx.metrics.inc("node_analyses")
+            ctx.node_analyses.append(f"[{node.id}] {analysis_text}")
+            ctx.logger.log(
+                "task",
+                "node_analysis",
+                f"Аналіз збою {node.id}",
+                analysis_text,
+                data={"node_id": node.id, "failed_rules": list(pending_fixes)},
+            )
+            pending_fixes.clear()
+            admitted.clear()
+            ctx.metrics.counters["admitted_rules"] = 0
+            old_status = node.status
+            node.set_status("skipped")
+            ctx.metrics.inc("nodes_skipped")
+            self._log_plan_event(
+                ctx, "status", f"{node.id} -> skipped",
+                f"Перевищено {max_node_retries} невдалі спроби: {analysis_text}",
+                node_id=node.id, **{"from": old_status, "to": "skipped"}, error=failure_text,
+            )
+            self._promote_done_ancestors(plan_root, node.id, ctx)
 
         if resume_from is not None:
             restored_root, _, flat_steps = PlanMigrator.from_jsonl(resume_from)
@@ -785,7 +839,7 @@ class Orchestrator:
                                 validation_rules=active_node.validation_rules, to="in_progress",
                             )
                             continue
-                        status = "error" if rw_decision.get("action") == "done" else status
+                        status = "error"
                         break
                     reviewed_rule_nodes.add(active_node.id)
 
@@ -810,11 +864,26 @@ class Orchestrator:
                     task, report, steps, plan_root=plan_root, active_node=active_node, pending_fixes=pending_fixes
                 )
 
-                try:
-                    decision = self.model_adapter(payload)
-                except Exception as exc:
+                decision: dict[str, Any] | None = None
+                adapter_exc: Exception | None = None
+                for attempt in range(self.adapter_retries + 1):
+                    try:
+                        decision = self.model_adapter(payload)
+                        break
+                    except Exception as exc:
+                        adapter_exc = exc
+                        if attempt < self.adapter_retries:
+                            ctx.metrics.inc("adapter_retries")
+                            ctx.logger.log(
+                                "system",
+                                "adapter_retry",
+                                f"Повтор виклику адаптера ({attempt + 1}/{self.adapter_retries})",
+                                f"{type(exc).__name__}: {exc}",
+                            )
+                            time.sleep(min(2.0, 0.5 * (attempt + 1)))
+                if decision is None:
                     status = "error"
-                    report = f"{type(exc).__name__}: {exc}"
+                    report = f"{type(adapter_exc).__name__}: {adapter_exc}"
                     ctx.metrics.inc("adapter_errors")
                     ctx.logger.log("system", "adapter_error", "Помилка адаптера", report)
                     break
@@ -934,7 +1003,6 @@ class Orchestrator:
                     if plan_root is not None and active_node is not None:
                         old = active_node.status
                         pending_fixes.clear()
-                        unaddressed_failed_paths.clear()
                         admitted.clear()
                         ctx.metrics.counters["admitted_rules"] = 0
                         active_node.set_status("skipped")
@@ -961,65 +1029,26 @@ class Orchestrator:
                     )
                     break
 
-                # BlindWriteError: block repeated `write` to a path with unaddressed validation failure
-                if tool_name == "write":
-                    w_path = str(ctx.resolve_path(str(tool_args.get("path", ""))))
-                    if w_path in unaddressed_failed_paths:
-                        err_msg = "BlindWriteError: спочатку відреагуй на помилку валідації"
-                        ctx.metrics.inc("blind_writes")
-                        ctx.metrics.inc("tool_errors")
-                        report = err_msg
-                        ctx.logger.log("task", "tool_error", "write_file", err_msg)
-                        ctx.history.append({"step": steps, "tool": "write", "ok": False, "report": err_msg})
-                        if plan_root is not None and active_node is not None:
-                            node_failures[active_node.id] = node_failures.get(active_node.id, 0) + 1
-                            if node_failures[active_node.id] > max_node_retries:
-                                analysis_payload = {
-                                    "action_request": "node_analysis",
-                                    "prompt": "вузол не вдався, ось failed rules і історія спроб, чому?",
-                                    "node": active_node.to_dict(),
-                                    "failed_rules": list(pending_fixes),
-                                    "history": list(ctx.history[-5:]),
-                                }
-                                try:
-                                    a_res = self.model_adapter(analysis_payload)
-                                    analysis_text = str(a_res.get("analysis") or a_res.get("summary") or err_msg)
-                                except Exception:
-                                    analysis_text = err_msg
-                                ctx.metrics.inc("node_analyses")
-                                ctx.node_analyses.append(f"[{active_node.id}] {analysis_text}")
-                                ctx.logger.log("task", "node_analysis", f"Аналіз збою {active_node.id}", analysis_text)
-                                pending_fixes.clear()
-                                unaddressed_failed_paths.clear()
-                                admitted.clear()
-                                ctx.metrics.counters["admitted_rules"] = 0
-                                old = active_node.status
-                                active_node.set_status("skipped")
-                                ctx.metrics.inc("nodes_skipped")
-                                self._log_plan_event(
-                                    ctx, "status", f"{active_node.id} -> skipped", analysis_text,
-                                    node_id=active_node.id, **{"from": old, "to": "skipped"}, error=err_msg,
-                                )
-                                self._promote_done_ancestors(plan_root, active_node.id, ctx)
-                        continue
-
-                # AdmittedToolCall gate: reject non-edit calls that do not reference any failed rule id
-                # (allow `read` on the failing file itself since `edit` requires `read` first)
+                # AdmittedToolCall gate: while failed rules are active only `read` (preparatory) and calls that
+                # address a failed rule id are allowed (edit resolves it); anything else is an AdmittingError.
                 tool_call_id = f"tc_{steps}"
-                is_read_of_failed = (
-                    tool_name == "read"
-                    and str(ctx.resolve_path(str(tool_args.get("path", "")))) in unaddressed_failed_paths
-                )
-                if is_read_of_failed:
-                    resolved_admitted, admit_err = [], None
-                else:
-                    resolved_admitted, admit_err = admitted.check_and_resolve(tool_name, tool_args, steps, tool_call_id)
+                resolved_admitted, admit_err = admitted.check_and_resolve(tool_name, tool_args, steps, tool_call_id)
                 if admit_err is not None:
                     ctx.metrics.inc("admitting_errors")
                     ctx.metrics.inc("tool_errors")
                     report = admit_err
-                    ctx.logger.log("task", "tool_error", tool_name, admit_err)
+                    ctx.logger.log(
+                        "task",
+                        "tool_error",
+                        tool_name,
+                        admit_err,
+                        data={"error_type": "AdmittingError", "tool": tool_name},
+                    )
                     ctx.history.append({"step": steps, "tool": tool_name, "ok": False, "report": admit_err})
+                    if plan_root is not None and active_node is not None:
+                        node_failures[active_node.id] = node_failures.get(active_node.id, 0) + 1
+                        if node_failures[active_node.id] > max_node_retries:
+                            analyze_and_skip(active_node, admit_err)
                     continue
 
                 tool_fn = ctx.services.get(tool_name)
@@ -1050,8 +1079,6 @@ class Orchestrator:
                 if outcome["ok"]:
                     report = str(outcome["result"])
                     self.circuit_breaker.record_success(tool_name)
-                    if tool_name == "edit" and tool_args.get("path"):
-                        unaddressed_failed_paths.discard(str(ctx.resolve_path(str(tool_args["path"]))))
                     for res_ev in resolved_admitted:
                         ctx.metrics.inc("resolved_by_edit")
                         ctx.logger.log(
@@ -1150,12 +1177,10 @@ class Orchestrator:
                             pending_fixes.clear()
                             admitted.clear()
                             ctx.metrics.counters["admitted_rules"] = 0
-                            unaddressed_failed_paths.discard(str(ctx.resolve_path(target_to_check)))
                         else:
                             pending_fixes = list(details.get("failed_rules") or [])
                             admitted.admit(pending_fixes, step=steps)
                             ctx.metrics.counters["admitted_rules"] = len(admitted.active_rules)
-                            unaddressed_failed_paths.add(str(ctx.resolve_path(target_to_check)))
                         for idx_r, r_item in enumerate(details.get("details") or []):
                             rule_obj = (
                                 node_rules[idx_r]
@@ -1201,45 +1226,7 @@ class Orchestrator:
                     else:
                         node_failures[active_node.id] = node_failures.get(active_node.id, 0) + 1
                         if node_failures[active_node.id] > max_node_retries:
-                            # Stage 3: Force model to analyze why the node failed before moving on
-                            analysis_payload = {
-                                "action_request": "node_analysis",
-                                "prompt": "вузол не вдався, ось failed rules і історія спроб, чому?",
-                                "node": active_node.to_dict(),
-                                "failed_rules": list(pending_fixes),
-                                "history": list(ctx.history[-5:]),
-                            }
-                            try:
-                                a_res = self.model_adapter(analysis_payload)
-                                analysis_text = str(
-                                    a_res.get("analysis")
-                                    or a_res.get("summary")
-                                    or a_res.get("result")
-                                    or report
-                                )
-                            except Exception:
-                                analysis_text = report
-                            ctx.metrics.inc("node_analyses")
-                            ctx.node_analyses.append(f"[{active_node.id}] {analysis_text}")
-                            ctx.logger.log(
-                                "task",
-                                "node_analysis",
-                                f"Аналіз збою {active_node.id}",
-                                analysis_text,
-                                data={"node_id": active_node.id, "failed_rules": list(pending_fixes)},
-                            )
-                            pending_fixes.clear()
-                            unaddressed_failed_paths.clear()
-                            admitted.clear()
-                            ctx.metrics.counters["admitted_rules"] = 0
-                            active_node.set_status("skipped")
-                            ctx.metrics.inc("nodes_skipped")
-                            self._log_plan_event(
-                                ctx, "status", f"{active_node.id} -> skipped",
-                                f"Перевищено {max_node_retries} невдалі спроби: {analysis_text}",
-                                node_id=active_node.id, **{"from": old, "to": "skipped"}, error=report,
-                            )
-                            self._promote_done_ancestors(plan_root, active_node.id, ctx)
+                            analyze_and_skip(active_node, report)
                         else:
                             active_node.set_status("failed")
                             self._log_plan_event(
@@ -1266,7 +1253,7 @@ class Orchestrator:
                 "rules_generated": int(snap.get("rules_generated", 0)),
                 "rules_passed": int(snap.get("rules_passed", 0)),
                 "rules_rejected": int(snap.get("rules_rejected", 0)),
-                "blind_writes": int(snap.get("blind_writes", 0)),
+                "blind_writes": count_blind_writes(ctx.logger.events),
                 "node_analyses": int(snap.get("node_analyses", 0)),
                 "admitted_rules": len(admitted.active_rules),
                 "resolved_by_edit": int(snap.get("resolved_by_edit", 0)),
@@ -1289,7 +1276,7 @@ class Orchestrator:
             "error": report if status == "error" else "",
             "hints": list(ctx.hints),
             "compactions": self.token_counter.compactions,
-            "metrics": ctx.metrics.snapshot(),
+            "metrics": {**ctx.metrics.snapshot(), "blind_writes": count_blind_writes(ctx.logger.events)},
             "plan": plan_root.to_dict() if plan_root else None,
             "events": list(ctx.logger.events),
         }

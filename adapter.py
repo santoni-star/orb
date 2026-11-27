@@ -128,6 +128,78 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
 ]
 
 
+_RULE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "type": {"type": "string", "enum": ["exists", "contains", "equals", "click_equals"]},
+        "target": {"type": "string", "description": "CSS-селектор (#id, .class, tag) або послідовність кліків через кому"},
+        "expected": {"type": "string"},
+    },
+    "required": ["type", "target"],
+}
+
+_PLAN_NODE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "id": {"type": "string"},
+        "title": {"type": "string"},
+        "description": {"type": "string"},
+        "validation_rules": {"type": "array", "items": _RULE_SCHEMA},
+    },
+    "required": ["id", "title"],
+}
+
+# Virtual tools: let a live model drive the plan tree (they are mapped to orchestrator actions, never executed).
+PLAN_TOOL_SCHEMAS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "plan_tree",
+            "description": "Створити підзадачі кореня плану (викликай один раз, коли поточний вузол — root без дітей).",
+            "parameters": {
+                "type": "object",
+                "properties": {"children": {"type": "array", "items": _PLAN_NODE_SCHEMA}},
+                "required": ["children"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "add_children",
+            "description": "Розбити поточний вузол на дочірні підзадачі.",
+            "parameters": {
+                "type": "object",
+                "properties": {"children": {"type": "array", "items": _PLAN_NODE_SCHEMA}},
+                "required": ["children"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "rewrite_node",
+            "description": "Переписати поточний вузол: нова назва/опис/validation_rules (якщо правила слабкі або вузол не вдався).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "description": {"type": "string"},
+                    "validation_rules": {"type": "array", "items": _RULE_SCHEMA},
+                },
+            },
+        },
+    },
+]
+PLAN_TOOL_ACTIONS = {"plan_tree": "plan", "add_children": "add_children", "rewrite_node": "rewrite"}
+
+PLAN_INSTRUCTION = (
+    "\n[Інструкція] Якщо поточний вузол — root без дітей, виклич plan_tree (children з id, title, description, "
+    "validation_rules). Інакше виконуй вузол інструментами. Якщо є [Потрібно виправити] або активні правила — "
+    "роби edit з посиланням на id/селектор із правила (спершу read файлу), а не повторний write."
+)
+
+
 class OpenAICompatibleAdapter:
     """Calls any OpenAI-compatible /chat/completions endpoint using stdlib urllib."""
 
@@ -175,7 +247,7 @@ class OpenAICompatibleAdapter:
         if not self._messages:
             self.reset_turn(str(ctx.get("task", "")))
             if ctx.get("plan"):
-                self._messages[1]["content"] += "\n\n[План]\n" + json.dumps(ctx["plan"], ensure_ascii=False)
+                self._messages[1]["content"] += "\n\n[План]\n" + json.dumps(ctx["plan"], ensure_ascii=False) + PLAN_INSTRUCTION
             elif ctx.get("expected_selectors"):
                 self._messages[1]["content"] += "\n[Очікувані селектори]: " + ", ".join(ctx["expected_selectors"])
         elif self._last_tool_call_id is not None:
@@ -228,6 +300,8 @@ class OpenAICompatibleAdapter:
             "stream": False,
             "messages": self._messages,
         }
+        if ctx.get("plan"):
+            tools.extend(PLAN_TOOL_SCHEMAS)
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
@@ -280,16 +354,27 @@ class OpenAICompatibleAdapter:
         }
         tool_calls = message.get("tool_calls") or []
         if tool_calls:
-            self._messages.append(message)
             call = tool_calls[0]
+            # Only the first call is executed, so keep only it in history (every tool_call id needs a tool reply).
+            kept = dict(message)
+            kept["tool_calls"] = [call]
+            self._messages.append(kept)
             self._last_tool_call_id = call.get("id") or "call_1"
             fn = call.get("function") or {}
             name = fn.get("name", "")
             self._last_tool_name = name
             raw_args = fn.get("arguments", "{}")
-            args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
-            self._last_tool_args = args if isinstance(args, dict) else {}
-            res: dict[str, Any] = {"action": "tool_call", "tool": name, "args": args, "usage": usage}
+            try:
+                args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+            except json.JSONDecodeError:
+                args = {}
+            if not isinstance(args, dict):
+                args = {}
+            self._last_tool_args = args
+            if name in PLAN_TOOL_ACTIONS:
+                res: dict[str, Any] = {"action": PLAN_TOOL_ACTIONS[name], **args, "usage": usage}
+            else:
+                res = {"action": "tool_call", "tool": name, "args": args, "usage": usage}
             if thinking:
                 res["thinking"] = thinking
             elif content:
@@ -300,11 +385,8 @@ class OpenAICompatibleAdapter:
             res["thinking"] = thinking
         return res
 
-    def __call__(self, ctx: dict[str, Any]) -> dict[str, Any]:
-        if not self.config.api_key:
-            raise RuntimeError("Не задано API ключ для OpenAI-сумісного провайдера.")
+    def _post(self, payload: dict[str, Any]) -> dict[str, Any]:
         url = self.config.base_url.rstrip("/") + "/chat/completions"
-        payload = self.build_payload(ctx)
         req = urllib.request.Request(
             url,
             data=json.dumps(payload).encode("utf-8"),
@@ -316,7 +398,7 @@ class OpenAICompatibleAdapter:
         )
         try:
             with urllib.request.urlopen(req, timeout=self.config.timeout) as resp:
-                body = json.loads(resp.read().decode("utf-8"))
+                return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             err_body = exc.read().decode("utf-8", errors="replace")
             raise RuntimeError(f"HTTP {exc.code} від {url}: {err_body[:300]}") from exc
@@ -324,7 +406,80 @@ class OpenAICompatibleAdapter:
             raise RuntimeError(
                 f"Немає відповіді від {url} (timeout={self.config.timeout}s): {exc}"
             ) from exc
-        return self.parse_response(body)
+
+    def _one_shot(self, system: str, user: str) -> tuple[str, dict[str, int]]:
+        """Stateless side question (does not touch the main conversation history)."""
+        body = self._post({
+            "model": self.config.model,
+            "temperature": self.config.temperature,
+            "stream": False,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user[:4000]},
+            ],
+        })
+        choices = body.get("choices") or [{}]
+        text = str((choices[0].get("message") or {}).get("content") or "").strip()
+        _, text = self._extract_thinking({}, text)
+        raw = body.get("usage") or {}
+        usage = {
+            "prompt": int(raw.get("prompt_tokens", 0) or 0),
+            "completion": int(raw.get("completion_tokens", 0) or 0),
+            "total": int(raw.get("total_tokens", 0) or 0),
+        }
+        return text, usage
+
+    def _handle_action_request(self, request: str, ctx: dict[str, Any]) -> dict[str, Any]:
+        node = ctx.get("node") or {}
+        if request == "node_analysis":
+            fixes = [
+                {"expected": f.get("expected"), "actual": f.get("actual"), "fix": f.get("fix_instruction")}
+                for f in (ctx.get("failed_rules") or [])[:8]
+            ]
+            user = json.dumps(
+                {
+                    "node": {k: node.get(k) for k in ("id", "title", "description", "validation_rules")},
+                    "failed_rules": fixes,
+                    "history": ctx.get("history", [])[-5:],
+                },
+                ensure_ascii=False,
+            )
+            text, usage = self._one_shot(
+                "Ти аналізуєш провал вузла плану. Коротко (2-3 речення, українською) поясни, чому вузол не вдався "
+                "і що зробити інакше. Без markdown.",
+                user,
+            )
+            return {"action": "done", "analysis": text or "Причину не визначено.", "usage": usage}
+
+        # review_validation_rules
+        user = json.dumps(
+            {"node": {"id": node.get("id"), "title": node.get("title")}, "validation_rules": ctx.get("validation_rules")},
+            ensure_ascii=False,
+        )
+        text, usage = self._one_shot(
+            'Відповідай лише JSON: {"accept": true|false, "reason": "..."}. accept=true тільки якщо ці правила '
+            "реально відсікають невалідний HTML (а не проходять на будь-якому файлі).",
+            user,
+        )
+        accept = True
+        reason = text
+        try:
+            start, end = text.find("{"), text.rfind("}")
+            parsed = json.loads(text[start : end + 1]) if start != -1 and end > start else {}
+            if "accept" in parsed:
+                accept = bool(parsed["accept"])
+                reason = str(parsed.get("reason", ""))
+        except json.JSONDecodeError:
+            accept = not text.lower().lstrip().startswith(("ні", "no", "false"))
+        return {"action": "done", "accept": accept, "reason": reason, "usage": usage}
+
+    def __call__(self, ctx: dict[str, Any]) -> dict[str, Any]:
+        if not self.config.api_key:
+            raise RuntimeError("Не задано API ключ для OpenAI-сумісного провайдера.")
+        request = ctx.get("action_request")
+        if request in ("node_analysis", "review_validation_rules"):
+            return self._handle_action_request(request, ctx)
+        return self.parse_response(self._post(self.build_payload(ctx)))
 
 
 class AutoDemoAdapter:
