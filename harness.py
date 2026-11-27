@@ -1,0 +1,661 @@
+"""Obert Harness — pure Python agent harness (stdlib only).
+
+Implements:
+- Stage 1: Harness, plugin discovery (load_plugins), Kahn's topological sort (top_sort) with cycle detection.
+- Stage 2: Plugin lifecycle (setup / teardown in reverse order with rollback support).
+- Stage 3: Safety — safe_execute decorator (JSONL logging with system/task tags), StallDetector, TokenCounter + compaction.
+- Stage 5: Orchestrator loop (context assembly, model_adapter, tool_call, validators, JSONL logging).
+"""
+
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import functools
+import importlib.util
+import inspect
+import json
+from pathlib import Path
+import time
+from typing import Any, Callable, Protocol, runtime_checkable
+
+
+LOG_VERSION = 1
+
+
+class CycleError(ValueError):
+    """Raised when plugin dependencies contain a cycle."""
+
+
+class MissingDependencyError(ValueError):
+    """Raised when a plugin requires a service that no plugin provides."""
+
+
+@runtime_checkable
+class Plugin(Protocol):
+    name: str
+    provides: list[str]
+    requires: list[str]
+
+    def setup(self, ctx: "Context") -> None: ...
+    def teardown(self, ctx: "Context") -> None: ...
+
+
+def migrate_log_entry(entry: dict[str, Any]) -> dict[str, Any]:
+    """Migrate a JSONL log entry from v0 (unversioned) to LOG_VERSION (1)."""
+    migrated = dict(entry)
+    version = migrated.get("version", 0)
+    if version < 1:
+        migrated["version"] = 1
+        if migrated.get("tag") not in ("system", "task"):
+            migrated["tag"] = "system"
+        migrated.setdefault("detail", "")
+    return migrated
+
+
+class JsonlLogger:
+    """Append-only JSONL event logger with schema version, migrator, and system/task tags."""
+
+    def __init__(self, log_path: str | Path | None = None) -> None:
+        self.log_path = Path(log_path) if log_path is not None else None
+        self.events: list[dict[str, Any]] = []
+        if self.log_path is not None:
+            self.log_path.parent.mkdir(parents=True, exist_ok=True)
+
+    def log(
+        self,
+        tag: str,
+        kind: str,
+        title: str,
+        detail: str = "",
+        data: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        if tag not in ("system", "task"):
+            raise ValueError(f"Invalid log tag: {tag!r}. Expected 'system' or 'task'.")
+        entry: dict[str, Any] = {
+            "version": LOG_VERSION,
+            "id": len(self.events) + 1,
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "tag": tag,
+            "kind": kind,
+            "title": title,
+            "detail": detail,
+        }
+        if data is not None:
+            entry["data"] = data
+        self.events.append(entry)
+        if self.log_path is not None:
+            with self.log_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        return entry
+
+    @staticmethod
+    def read_migrated(log_path: str | Path) -> list[dict[str, Any]]:
+        path = Path(log_path)
+        if not path.exists():
+            return []
+        entries = []
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                entries.append(migrate_log_entry(json.loads(line)))
+        return entries
+
+
+@dataclass
+class Metrics:
+    """Lightweight metrics service attached to ctx.metrics."""
+
+    counters: dict[str, int] = field(default_factory=dict)
+
+    def inc(self, name: str, value: int = 1) -> int:
+        self.counters[name] = self.counters.get(name, 0) + value
+        return self.counters[name]
+
+    def get(self, name: str, default: int = 0) -> int:
+        return self.counters.get(name, default)
+
+    def snapshot(self) -> dict[str, int]:
+        return dict(self.counters)
+
+
+@dataclass
+class Context:
+    """Shared execution context passed to plugins, safety guards, and the orchestrator."""
+
+    workdir: Path
+    allowlist: list[str] = field(default_factory=list)
+    services: dict[str, Any] = field(default_factory=dict)
+    tool_schemas: dict[str, dict[str, Any]] = field(default_factory=dict)
+    mcp_servers: dict[str, dict[str, Any]] | None = None
+    backups: dict[str, str] = field(default_factory=dict)
+    created_files: set[str] = field(default_factory=set)
+    hints: list[str] = field(default_factory=list)
+    history: list[dict[str, Any]] = field(default_factory=list)
+    logger: JsonlLogger = field(default_factory=JsonlLogger)
+    metrics: Metrics = field(default_factory=Metrics)
+    rollback_on_teardown: bool = False
+    command_runner: Callable[[str], str] | None = None
+
+    def resolve_path(self, rel_or_abs: str) -> Path:
+        p = Path(rel_or_abs)
+        if p.is_absolute():
+            return p
+        return (self.workdir / p).resolve()
+
+
+def safe_execute(
+    tag: str = "task",
+    logger_getter: Callable[..., JsonlLogger | None] | None = None,
+) -> Callable[[Callable[..., Any]], Callable[..., dict[str, Any]]]:
+    """Decorator around plugin/tool calls.
+
+    Catches any Exception, writes a JSONL record with tag 'system' or 'task',
+    and returns an error payload to the model instead of crashing.
+    """
+
+    def decorator(fn: Callable[..., Any]) -> Callable[..., dict[str, Any]]:
+        @functools.wraps(fn)
+        def wrapper(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            logger = logger_getter(*args, **kwargs) if logger_getter else None
+            try:
+                result = fn(*args, **kwargs)
+                if logger is not None:
+                    logger.log(tag, "tool_result", fn.__name__, str(result)[:300])
+                return {"ok": True, "result": result}
+            except Exception as exc:
+                err_msg = f"{type(exc).__name__}: {exc}"
+                if logger is not None:
+                    logger.log("system" if tag == "system" else tag, "tool_error", fn.__name__, err_msg)
+                return {"ok": False, "error": err_msg}
+
+        return wrapper
+
+    return decorator
+
+
+class StallDetector:
+    """Detects repeated identical tool calls.
+
+    Waits for two identical calls in a row; on the third identical call,
+    appends a hint into `ctx.hints` and signals a stall.
+    """
+
+    def __init__(self, threshold: int = 3) -> None:
+        if threshold < 2:
+            raise ValueError("threshold must be >= 2")
+        self.threshold = threshold
+        self._last_key: str | None = None
+        self._streak: int = 0
+
+    @staticmethod
+    def make_key(tool_name: str, args: dict[str, Any]) -> str:
+        return f"{tool_name}:{json.dumps(args, sort_keys=True, ensure_ascii=False)}"
+
+    def record(self, tool_name: str, args: dict[str, Any], ctx: Context) -> bool:
+        """Record a call. Returns True if stall threshold is reached."""
+        key = self.make_key(tool_name, args)
+        if key == self._last_key:
+            self._streak += 1
+        else:
+            self._last_key = key
+            self._streak = 1
+
+        if self._streak >= self.threshold:
+            hint = (
+                f"Підказка (stall detector): виклик `{tool_name}` з тими самими "
+                f"аргументами повторено {self._streak} рази поспіль. Зміни підхід або заверши хід."
+            )
+            if hint not in ctx.hints:
+                ctx.hints.append(hint)
+            return True
+        return False
+
+
+class DuplicateDetector:
+    """Detects non-consecutive duplicate tool calls across the session (anti-session-poisoning)."""
+
+    def __init__(self, max_occurrences: int = 3) -> None:
+        self.max_occurrences = max_occurrences
+        self._counts: dict[str, int] = {}
+
+    def record(self, tool_name: str, args: dict[str, Any], ctx: Context) -> bool:
+        key = StallDetector.make_key(tool_name, args)
+        self._counts[key] = self._counts.get(key, 0) + 1
+        if self._counts[key] >= self.max_occurrences:
+            hint = (
+                f"Підказка (duplicate detector): виклик `{tool_name}` вже повторювався "
+                f"{self._counts[key]} разів у цій сесії."
+            )
+            if hint not in ctx.hints:
+                ctx.hints.append(hint)
+            return True
+        return False
+
+
+class CircuitBreaker:
+    """Opens the circuit for a tool after consecutive failures to prevent cascading errors."""
+
+    def __init__(self, failure_threshold: int = 3) -> None:
+        self.failure_threshold = failure_threshold
+        self._failures: dict[str, int] = {}
+        self.open_circuits: set[str] = set()
+
+    def is_open(self, tool_name: str) -> bool:
+        return tool_name in self.open_circuits
+
+    def record_success(self, tool_name: str) -> None:
+        self._failures[tool_name] = 0
+        self.open_circuits.discard(tool_name)
+
+    def record_failure(self, tool_name: str) -> bool:
+        count = self._failures.get(tool_name, 0) + 1
+        self._failures[tool_name] = count
+        if count >= self.failure_threshold:
+            self.open_circuits.add(tool_name)
+            return True
+        return False
+
+
+class ToolIndex:
+    """Needle-style persistent tool/script registry returning top-N matching tools."""
+
+    def __init__(self) -> None:
+        self._entries: dict[str, str] = {}
+
+    def register(self, name: str, description: str) -> None:
+        self._entries[name] = description
+
+    def search(self, query: str, top_k: int = 5) -> list[tuple[str, str]]:
+        terms = [t.lower() for t in query.split() if t.strip()]
+        if not terms:
+            return list(self._entries.items())[:top_k]
+        scored: list[tuple[int, str, str]] = []
+        for name, desc in self._entries.items():
+            haystack = f"{name} {desc}".lower()
+            score = sum(1 for t in terms if t in haystack)
+            if score > 0:
+                scored.append((score, name, desc))
+        scored.sort(key=lambda item: (-item[0], item[1]))
+        return [(name, desc) for _, name, desc in scored[:top_k]]
+
+
+class TokenCounter:
+    """Counts characters after each step and triggers context compaction near the limit."""
+
+    def __init__(self, max_chars: int = 8000, compact_ratio: float = 0.8) -> None:
+        self.max_chars = max_chars
+        self.compact_ratio = compact_ratio
+        self.compactions: int = 0
+        self.last_chars: int = 0
+        self.last_tokens: int = 0
+
+    def count(self, context_payload: dict[str, Any]) -> int:
+        serialized = json.dumps(context_payload, ensure_ascii=False)
+        self.last_chars = len(serialized)
+        self.last_tokens = max(1, round(self.last_chars / 4))
+        return self.last_chars
+
+    def needs_compaction(self) -> bool:
+        return self.last_chars >= int(self.max_chars * self.compact_ratio)
+
+    def compact(self, ctx: Context, keep_last: int = 2) -> str:
+        """Compact older history entries into a single concise summary."""
+        if len(ctx.history) <= keep_last:
+            return "компактація не потрібна"
+        dropped = ctx.history[:-keep_last]
+        kept = ctx.history[-keep_last:]
+        summary_items = [
+            f"{item.get('step', '?')}:{item.get('tool', 'step')}({'ok' if item.get('ok', True) else 'err'})"
+            for item in dropped
+        ]
+        summary_entry = {
+            "step": "compacted",
+            "tool": "summary",
+            "ok": True,
+            "summary": f"Згорнуто кроків ({len(dropped)}): " + ", ".join(summary_items),
+        }
+        ctx.history = [summary_entry, *kept]
+        self.compactions += 1
+        return summary_entry["summary"]
+
+
+def top_sort(plugins: list[Plugin]) -> list[Plugin]:
+    """Order plugins using Kahn's algorithm based on `requires` -> `provides`.
+
+    Raises CycleError if a dependency cycle is detected, or MissingDependencyError
+    if a required service is not provided by any plugin.
+    """
+    provider_of: dict[str, str] = {}
+    by_name: dict[str, Plugin] = {}
+
+    for plugin in plugins:
+        if plugin.name in by_name:
+            raise ValueError(f"Duplicate plugin name: {plugin.name}")
+        by_name[plugin.name] = plugin
+        for svc in getattr(plugin, "provides", [plugin.name]):
+            provider_of[svc] = plugin.name
+
+    in_degree: dict[str, int] = {name: 0 for name in by_name}
+    dependents: dict[str, list[str]] = {name: [] for name in by_name}
+
+    for name, plugin in by_name.items():
+        seen_deps: set[str] = set()
+        for req in getattr(plugin, "requires", []):
+            if req not in provider_of:
+                raise MissingDependencyError(
+                    f"Плагін '{name}' потребує сервіс '{req}', який ніхто не надає."
+                )
+            dep_plugin = provider_of[req]
+            if dep_plugin == name:
+                raise CycleError(f"Плагін '{name}' залежить сам від себе.")
+            if dep_plugin not in seen_deps:
+                seen_deps.add(dep_plugin)
+                dependents[dep_plugin].append(name)
+                in_degree[name] += 1
+
+    queue: deque[str] = deque(sorted(name for name, deg in in_degree.items() if deg == 0))
+    ordered: list[Plugin] = []
+
+    while queue:
+        current = queue.popleft()
+        ordered.append(by_name[current])
+        for nxt in sorted(dependents[current]):
+            in_degree[nxt] -= 1
+            if in_degree[nxt] == 0:
+                queue.append(nxt)
+
+    if len(ordered) != len(by_name):
+        unresolved = sorted(name for name, deg in in_degree.items() if deg > 0)
+        raise CycleError(f"Виявлено цикл залежностей плагінів: {', '.join(unresolved)}")
+
+    return ordered
+
+
+class Harness:
+    """Core plugin loader, dependency resolver, and lifecycle manager."""
+
+    def __init__(self, ctx: Context | None = None, workdir: str | Path = ".") -> None:
+        self.ctx = ctx if ctx is not None else Context(workdir=Path(workdir).resolve())
+        self.loaded_plugins: list[Plugin] = []
+
+    @property
+    def services(self) -> dict[str, Any]:
+        return self.ctx.services
+
+    def _discover_plugins(self, plugins_dir: str | Path) -> list[Plugin]:
+        directory = Path(plugins_dir)
+        if not directory.exists():
+            raise FileNotFoundError(f"Папку плагінів не знайдено: {directory}")
+
+        discovered: list[Plugin] = []
+        for py_file in sorted(directory.glob("*.py")):
+            if py_file.name.startswith("_"):
+                continue
+            module_name = f"obert_plugin_{py_file.stem}"
+            spec = importlib.util.spec_from_file_location(module_name, py_file)
+            if spec is None or spec.loader is None:
+                continue
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+
+            for _, obj in inspect.getmembers(module, inspect.isclass):
+                if obj.__module__ != module_name:
+                    continue
+                if callable(getattr(obj, "setup", None)) and callable(getattr(obj, "teardown", None)):
+                    discovered.append(obj())
+        return discovered
+
+    def load_plugins(self, plugins_dir: str | Path = "plugins", plugins: list[Plugin] | None = None) -> list[str]:
+        """Discover (or accept) plugins, topologically sort them, and call setup()."""
+        candidates = plugins if plugins is not None else self._discover_plugins(plugins_dir)
+        ordered = top_sort(candidates)
+        self.loaded_plugins = []
+        for plugin in ordered:
+            plugin.setup(self.ctx)
+            self.loaded_plugins.append(plugin)
+            self.ctx.logger.log(
+                "system",
+                "plugin_load",
+                f"setup {plugin.name}",
+                f"Потребує: {', '.join(plugin.requires) or '—'}",
+            )
+        return [p.name for p in self.loaded_plugins]
+
+    def teardown(self) -> list[str]:
+        """Call teardown() on all loaded plugins in reverse initialization order."""
+        torn_down: list[str] = []
+        for plugin in reversed(self.loaded_plugins):
+            try:
+                plugin.teardown(self.ctx)
+                self.ctx.logger.log("system", "teardown", f"teardown {plugin.name}", "Сервіс знято.")
+            except Exception as exc:
+                self.ctx.logger.log("system", "teardown_error", f"teardown {plugin.name}", str(exc))
+            torn_down.append(plugin.name)
+        self.loaded_plugins.clear()
+        return torn_down
+
+
+class Orchestrator:
+    """Stage 5: Runs the model-tool-validator loop until green, stall, circuit-break, or budget exhaustion."""
+
+    def __init__(
+        self,
+        harness: Harness,
+        model_adapter: Callable[[dict[str, Any]], dict[str, Any]],
+        max_steps: int = 6,
+        stall_threshold: int = 3,
+        duplicate_threshold: int = 4,
+        circuit_threshold: int = 3,
+        max_chars: int = 8000,
+    ) -> None:
+        self.harness = harness
+        self.model_adapter = model_adapter
+        self.max_steps = max_steps
+        self.stall_detector = StallDetector(threshold=stall_threshold)
+        self.duplicate_detector = DuplicateDetector(max_occurrences=duplicate_threshold)
+        self.circuit_breaker = CircuitBreaker(failure_threshold=circuit_threshold)
+        self.token_counter = TokenCounter(max_chars=max_chars)
+
+    def _build_context(self, task: str, report: str, step: int) -> dict[str, Any]:
+        ctx = self.harness.ctx
+        return {
+            "task": task,
+            "step": step,
+            "max_steps": self.max_steps,
+            "tools": sorted(ctx.services.keys()),
+            "tool_schemas": dict(ctx.tool_schemas),
+            "allow": list(ctx.allowlist),
+            "report": report,
+            "hints": list(ctx.hints),
+            "history": list(ctx.history),
+        }
+
+    def run(
+        self,
+        task: str,
+        plugins_dir: str | Path = "plugins",
+        plugins: list[Plugin] | None = None,
+        validate_path: str | None = None,
+        validate_profile: str = "general",
+    ) -> dict[str, Any]:
+        ctx = self.harness.ctx
+        status = "running"
+        steps = 0
+        report = ""
+
+        self.harness.load_plugins(plugins_dir=plugins_dir, plugins=plugins)
+        ctx.logger.log("task", "turn_start", "Хід відкрито", task)
+
+        try:
+            while status == "running":
+                if steps >= self.max_steps:
+                    status = "budget"
+                    ctx.metrics.inc("budget_exhausted")
+                    ctx.logger.log(
+                        "system",
+                        "budget",
+                        "BUDGET_EXHAUSTED",
+                        f"Ліміт кроків моделі: {self.max_steps}.",
+                    )
+                    break
+
+                payload = self._build_context(task, report, steps)
+                chars = self.token_counter.count(payload)
+                ctx.logger.log(
+                    "system",
+                    "token_count",
+                    f"Контекст ≈ {self.token_counter.last_tokens} токенів",
+                    f"{chars} символів (ліміт {self.token_counter.max_chars}).",
+                )
+                if self.token_counter.needs_compaction():
+                    compacted = self.token_counter.compact(ctx)
+                    ctx.metrics.inc("compactions")
+                    ctx.logger.log("system", "compact", "Компактація контексту", compacted)
+                    payload = self._build_context(task, report, steps)
+
+                try:
+                    decision = self.model_adapter(payload)
+                except Exception as exc:
+                    status = "error"
+                    report = f"{type(exc).__name__}: {exc}"
+                    ctx.metrics.inc("adapter_errors")
+                    ctx.logger.log("system", "adapter_error", "Помилка адаптера", report)
+                    break
+                steps += 1
+                ctx.metrics.inc("steps")
+                usage = decision.get("usage")
+                if isinstance(usage, dict):
+                    p_tok = int(usage.get("prompt", 0) or 0)
+                    c_tok = int(usage.get("completion", 0) or 0)
+                    ctx.metrics.inc("prompt_tokens", p_tok)
+                    ctx.metrics.inc("completion_tokens", c_tok)
+                    ctx.metrics.inc("total_tokens", int(usage.get("total", 0) or 0))
+                    if p_tok:
+                        ctx.metrics.counters["last_prompt_tokens"] = p_tok
+                if decision.get("thinking"):
+                    ctx.logger.log("task", "thinking", "Роздуми", str(decision["thinking"]))
+                action = decision.get("action")
+
+                if action == "done":
+                    status = "done"
+                    ctx.logger.log(
+                        "task",
+                        "turn_end",
+                        "Хід завершено",
+                        decision.get("summary", "Задачу виконано."),
+                    )
+                    break
+
+                if action != "tool_call":
+                    status = "error"
+                    ctx.metrics.inc("adapter_errors")
+                    ctx.logger.log("system", "adapter_error", "Невідома дія адаптера", str(decision))
+                    break
+
+                tool_name = decision["tool"]
+                tool_args = decision.get("args", {})
+                ctx.logger.log("task", "tool_call", tool_name, json.dumps(tool_args, ensure_ascii=False))
+
+                if self.circuit_breaker.is_open(tool_name):
+                    status = "circuit_open"
+                    ctx.metrics.inc("circuit_open")
+                    ctx.logger.log(
+                        "system",
+                        "circuit_breaker",
+                        "CIRCUIT_OPEN",
+                        f"Інструмент '{tool_name}' заблоковано circuit breaker після серії помилок.",
+                    )
+                    break
+
+                if self.stall_detector.record(tool_name, tool_args, ctx):
+                    status = "stall"
+                    ctx.metrics.inc("stalls")
+                    ctx.logger.log(
+                        "system",
+                        "stall",
+                        "STALL_DETECTED",
+                        ctx.hints[-1] if ctx.hints else "Повторний виклик зупинено.",
+                    )
+                    break
+
+                if self.duplicate_detector.record(tool_name, tool_args, ctx):
+                    status = "duplicate"
+                    ctx.metrics.inc("duplicates")
+                    ctx.logger.log(
+                        "system",
+                        "duplicate",
+                        "DUPLICATE_DETECTED",
+                        ctx.hints[-1] if ctx.hints else "Занадто багато дублікатів у сесії.",
+                    )
+                    break
+
+                tool_fn = ctx.services.get(tool_name)
+                if tool_fn is None:
+                    report = f"сервіс '{tool_name}' не знайдено"
+                    ctx.metrics.inc("tool_errors")
+                    self.circuit_breaker.record_failure(tool_name)
+                    ctx.logger.log("system", "tool_error", tool_name, report)
+                    ctx.history.append({"step": steps, "tool": tool_name, "ok": False, "report": report})
+                    continue
+
+                ctx.metrics.inc("tool_calls")
+                wrapped = safe_execute(tag="task", logger_getter=lambda *a, **kw: ctx.logger)(tool_fn)
+                t0 = time.monotonic()
+                outcome = wrapped(**tool_args)
+                elapsed_s = round(time.monotonic() - t0, 2)
+                if ctx.logger.events:
+                    ctx.logger.events[-1].setdefault("data", {})["elapsed_s"] = elapsed_s
+
+                if outcome["ok"]:
+                    report = str(outcome["result"])
+                    self.circuit_breaker.record_success(tool_name)
+                else:
+                    report = outcome["error"]
+                    ctx.metrics.inc("tool_errors")
+                    self.circuit_breaker.record_failure(tool_name)
+
+                ctx.history.append({
+                    "step": steps,
+                    "tool": tool_name,
+                    "ok": outcome["ok"],
+                    "report": report,
+                })
+
+                # Run structural + behavioral validators if target path is HTML and check service is loaded
+                target_to_check = validate_path or (
+                    tool_args.get("path") if tool_name in ("write", "edit") else None
+                )
+                is_html = bool(target_to_check and str(target_to_check).lower().endswith((".html", ".htm")))
+                if is_html and "check" in ctx.services and ctx.resolve_path(target_to_check).exists():
+                    check_wrapped = safe_execute(tag="task", logger_getter=lambda *a, **kw: ctx.logger)(
+                        ctx.services["check"]
+                    )
+                    check_res = check_wrapped(path=target_to_check, profile=validate_profile)
+                    if check_res["ok"]:
+                        details = check_res["result"]
+                        report = details["summary"]
+                        ctx.metrics.inc("checks_passed" if details["ok"] else "checks_failed")
+                        ctx.logger.log(
+                            "task",
+                            "check",
+                            "Перевірка: так" if details["ok"] else "Перевірка: ні",
+                            report,
+                        )
+                    else:
+                        report = check_res["error"]
+                        ctx.metrics.inc("checks_failed")
+        finally:
+            self.harness.teardown()
+
+        return {
+            "status": status,
+            "steps": steps,
+            "max_steps": self.max_steps,
+            "report": report,
+            "error": report if status == "error" else "",
+            "hints": list(ctx.hints),
+            "compactions": self.token_counter.compactions,
+            "metrics": ctx.metrics.snapshot(),
+            "events": list(ctx.logger.events),
+        }

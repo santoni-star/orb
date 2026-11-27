@@ -1,0 +1,447 @@
+"""Deterministic model adapters and calculator HTML template ported from the Obert prototype."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+import json
+import os
+from pathlib import Path
+import platform
+from typing import Any
+import urllib.error
+import urllib.request
+
+
+@dataclass
+class ProviderConfig:
+    """OpenAI-compatible provider settings."""
+
+    base_url: str = "https://api.openai.com/v1"
+    api_key: str = ""
+    model: str = "gpt-4o-mini"
+    temperature: float = 0.2
+    timeout: int = 60
+
+    @classmethod
+    def load(cls, path: str | Path = "obert_config.json") -> "ProviderConfig":
+        cfg_path = Path(path)
+        data: dict[str, Any] = {}
+        if cfg_path.exists():
+            try:
+                data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                data = {}
+        return cls(
+            base_url=str(data.get("base_url") or os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1"),
+            api_key=str(data.get("api_key") or os.environ.get("OPENAI_API_KEY") or ""),
+            model=str(data.get("model") or os.environ.get("OPENAI_MODEL") or "gpt-4o-mini"),
+            temperature=float(data.get("temperature", 0.2)),
+            timeout=int(data.get("timeout", 60)),
+        )
+
+    def save(self, path: str | Path = "obert_config.json") -> None:
+        Path(path).write_text(json.dumps(asdict(self), indent=2, ensure_ascii=False), encoding="utf-8")
+
+    def masked_dict(self) -> dict[str, Any]:
+        d = asdict(self)
+        if d["api_key"]:
+            key = d["api_key"]
+            d["api_key_masked"] = f"{key[:4]}...{key[-4:]}" if len(key) > 8 else "****"
+        else:
+            d["api_key_masked"] = ""
+        d.pop("api_key", None)
+        d["has_api_key"] = bool(self.api_key)
+        return d
+
+
+TOOL_SCHEMAS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "read",
+            "description": "Read a file from the workspace.",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "write",
+            "description": "Write full content to a file in the workspace.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "content": {"type": "string"},
+                },
+                "required": ["path", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "edit",
+            "description": "Replace a target substring in an existing file.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "find": {"type": "string"},
+                    "replace": {"type": "string"},
+                },
+                "required": ["path", "find", "replace"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "bash",
+            "description": "Run a shell command (network hosts are restricted by allowlist).",
+            "parameters": {
+                "type": "object",
+                "properties": {"cmd": {"type": "string"}},
+                "required": ["cmd"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "check",
+            "description": "Run structural and behavioral validators on an HTML file.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "behavioral": {"type": "boolean"},
+                },
+                "required": ["path"],
+            },
+        },
+    },
+]
+
+
+class OpenAICompatibleAdapter:
+    """Calls any OpenAI-compatible /chat/completions endpoint using stdlib urllib."""
+
+    def __init__(self, config: ProviderConfig) -> None:
+        self.config = config
+        self._last_tool_call_id: str | None = None
+        self._last_tool_name: str | None = None
+        self._last_tool_args: dict[str, Any] = {}
+        self._messages: list[dict[str, Any]] = []
+        self._progress: list[str] = []
+
+    def reset_turn(self, task: str) -> None:
+        system_prompt = (
+            f"ORB agent ({platform.system()}). Workdir has `obert_config.json` & `mcp.json`. "
+            "Use minimum tool calls (1-2 max); never repeat steps listed in [Виконано]. "
+            "On Windows use `dir`/Python, not `ls`/`pwd`. `*` in allowlist = all hosts allowed."
+        )
+        self._messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": task},
+        ]
+        self._last_tool_call_id = None
+        self._last_tool_name = None
+        self._last_tool_args = {}
+        self._progress = []
+
+    MAX_TOOL_RESULT_CHARS = 1200
+    MAX_TOOL_DESC_CHARS = 120
+
+    def _collapse_previous_tool_turns(self) -> None:
+        """Keep only system + user(task + [Виконано] checklist) + latest tool turn to avoid context bloat."""
+        if len(self._messages) <= 4:
+            return
+        # Messages structure: [system, user, ...(older assistant/tool pairs)..., latest_assistant, latest_tool]
+        system_msg = self._messages[0]
+        base_task = self._messages[1]["content"].split("\n\n[Виконано]")[0]
+        progress_block = "\n".join(f"- [✓] {item}" for item in self._progress)
+        updated_user = {
+            "role": "user",
+            "content": f"{base_task}\n\n[Виконано]\n{progress_block}" if progress_block else base_task,
+        }
+        self._messages = [system_msg, updated_user, *self._messages[-2:]]
+
+    def build_payload(self, ctx: dict[str, Any]) -> dict[str, Any]:
+        if not self._messages:
+            self.reset_turn(str(ctx.get("task", "")))
+        elif self._last_tool_call_id is not None:
+            report = str(ctx.get("report", ""))
+            short_summary = report.splitlines()[0][:120] if report else "ok"
+            args_preview = json.dumps(self._last_tool_args, ensure_ascii=False)[:80]
+            self._progress.append(f"{self._last_tool_name}({args_preview}) -> {short_summary}")
+
+            if len(report) > self.MAX_TOOL_RESULT_CHARS:
+                dropped = len(report) - self.MAX_TOOL_RESULT_CHARS
+                report = f"{report[:self.MAX_TOOL_RESULT_CHARS]}\n[... обрізано {dropped} символів для економії токенів]"
+            hints = ctx.get("hints") or []
+            tool_content = report if not hints else f"{report}\nHints: {'; '.join(hints)}"
+            self._messages.append({
+                "role": "tool",
+                "tool_call_id": self._last_tool_call_id,
+                "name": self._last_tool_name or "tool",
+                "content": tool_content,
+            })
+            self._last_tool_call_id = None
+            self._collapse_previous_tool_turns()
+
+        available = set(ctx.get("tools", []))
+        tools = [t for t in TOOL_SCHEMAS if t["function"]["name"] in available]
+        dynamic_schemas = ctx.get("tool_schemas") or {}
+        for name, spec in dynamic_schemas.items():
+            if name in available:
+                desc = str(spec.get("description", ""))
+                if len(desc) > self.MAX_TOOL_DESC_CHARS:
+                    desc = desc[: self.MAX_TOOL_DESC_CHARS - 3] + "..."
+                tools.append({
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "description": desc,
+                        "parameters": spec.get("parameters", {"type": "object", "properties": {}}),
+                    },
+                })
+        payload: dict[str, Any] = {
+            "model": self.config.model,
+            "temperature": self.config.temperature,
+            "stream": False,
+            "messages": self._messages,
+        }
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
+        return payload
+
+    @staticmethod
+    def test_connection(config: ProviderConfig, timeout: int = 5) -> dict[str, Any]:
+        """Probe GET /models on the configured OpenAI-compatible provider."""
+        url = config.base_url.rstrip("/") + "/models"
+        headers = {"Accept": "application/json"}
+        if config.api_key:
+            headers["Authorization"] = f"Bearer {config.api_key}"
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                models = [m.get("id", "") for m in data.get("data", []) if isinstance(m, dict)]
+                return {"ok": True, "url": url, "models": models[:20]}
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="replace")
+            return {"ok": False, "url": url, "error": f"HTTP {exc.code}: {err_body[:200]}"}
+        except Exception as exc:
+            return {"ok": False, "url": url, "error": f"{type(exc).__name__}: {exc}"}
+
+    @staticmethod
+    def _extract_thinking(message: dict[str, Any], content: str) -> tuple[str, str]:
+        thinking = str(message.get("reasoning_content") or message.get("reasoning") or "").strip()
+        clean = content
+        if "<think>" in clean and "</think>" in clean:
+            start = clean.find("<think>")
+            end = clean.find("</think>", start)
+            if end != -1:
+                inner = clean[start + 7 : end].strip()
+                thinking = f"{thinking}\n{inner}".strip() if thinking else inner
+                clean = (clean[:start] + clean[end + 8 :]).strip()
+        return thinking, clean
+
+    def parse_response(self, data: dict[str, Any]) -> dict[str, Any]:
+        choices = data.get("choices") or []
+        if not choices:
+            return {"action": "error", "error": "Empty choices from provider"}
+        message = choices[0].get("message") or {}
+        raw_content = (message.get("content") or "").strip()
+        thinking, content = self._extract_thinking(message, raw_content)
+        raw_usage = data.get("usage") or {}
+        usage = {
+            "prompt": int(raw_usage.get("prompt_tokens", 0) or 0),
+            "completion": int(raw_usage.get("completion_tokens", 0) or 0),
+            "total": int(raw_usage.get("total_tokens", 0) or 0),
+        }
+        tool_calls = message.get("tool_calls") or []
+        if tool_calls:
+            self._messages.append(message)
+            call = tool_calls[0]
+            self._last_tool_call_id = call.get("id") or "call_1"
+            fn = call.get("function") or {}
+            name = fn.get("name", "")
+            self._last_tool_name = name
+            raw_args = fn.get("arguments", "{}")
+            args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+            self._last_tool_args = args if isinstance(args, dict) else {}
+            res: dict[str, Any] = {"action": "tool_call", "tool": name, "args": args, "usage": usage}
+            if thinking:
+                res["thinking"] = thinking
+            elif content:
+                res["thinking"] = content
+            return res
+        res = {"action": "done", "summary": content or "Задачу завершено.", "usage": usage}
+        if thinking:
+            res["thinking"] = thinking
+        return res
+
+    def __call__(self, ctx: dict[str, Any]) -> dict[str, Any]:
+        if not self.config.api_key:
+            raise RuntimeError("Не задано API ключ для OpenAI-сумісного провайдера.")
+        url = self.config.base_url.rstrip("/") + "/chat/completions"
+        payload = self.build_payload(ctx)
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {self.config.api_key}",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.config.timeout) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="replace")
+            raise RuntimeError(f"HTTP {exc.code} від {url}: {err_body[:300]}") from exc
+        except (TimeoutError, urllib.error.URLError, OSError) as exc:
+            raise RuntimeError(
+                f"Немає відповіді від {url} (timeout={self.config.timeout}s): {exc}"
+            ) from exc
+        return self.parse_response(body)
+
+
+class AutoDemoAdapter:
+    """Fallback adapter when no OpenAI API key is configured: routes greetings vs demo tasks."""
+
+    def __init__(self) -> None:
+        self._calc = CalculatorAdapter("index.html")
+        self._weather = WeatherAdapter()
+
+    def __call__(self, ctx: dict[str, Any]) -> dict[str, Any]:
+        task = str(ctx.get("task", "")).strip().lower()
+        if any(w in task for w in ("калькулятор", "calculator", "html")):
+            return self._calc(ctx)
+        if any(w in task for w in ("погода", "weather", "wttr")):
+            return self._weather(ctx)
+        return {
+            "action": "done",
+            "summary": (
+                "Привіт! Я агентний харнес Оберт. Зараз працює локальний демо-режим без API-ключа. "
+                "Налаштуй OpenAI-сумісний провайдер через /provider (або у веб-UI), "
+                "або запусти демо-сценарій: /calc, /weather, /stall."
+            ),
+        }
+
+
+SEVEN_MARKER = "<!--DIGIT7-->"
+SEVEN_BUTTON = '<button class="d" data-digit="7" type="button">7</button>'
+
+
+def calculator_page(seven: bool = True) -> str:
+    """Self-contained macOS-style calculator HTML page."""
+    seven_cell = SEVEN_BUTTON if seven else SEVEN_MARKER
+    return f"""<!doctype html>
+<html lang="uk">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>Калькулятор</title>
+<style>
+  html, body {{ margin: 0; height: 100%; background: #000; color: #fff; }}
+  body {{ display: grid; place-items: center; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }}
+  .calc {{ width: min(100%, 320px); padding: 16px; box-sizing: border-box; }}
+  .screen {{
+    min-height: 84px; display: flex; align-items: flex-end; justify-content: flex-end;
+    font-size: 56px; font-weight: 300; letter-spacing: -1px; padding: 8px 6px 18px;
+    font-variant-numeric: tabular-nums; overflow: hidden;
+  }}
+  .grid {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }}
+  button {{
+    height: 64px; border: 0; border-radius: 32px; font-size: 24px; font-weight: 450;
+  }}
+  button:active {{ filter: brightness(1.25); }}
+  .g {{ background: #a5a5a5; color: #000; }}
+  .d {{ background: #333; color: #fff; }}
+  .o {{ background: #ff9f0a; color: #fff; }}
+  .zero {{ grid-column: span 2; text-align: left; padding-left: 26px; }}
+</style>
+</head>
+<body>
+<div class="calc">
+  <div class="screen" id="d">0</div>
+  <div class="grid" id="keys">
+    <button class="g" data-k="c" type="button">C</button>
+    <button class="g" data-k="pm" type="button">±</button>
+    <button class="g" data-k="%" type="button">%</button>
+    <button class="o" data-k="÷" type="button">÷</button>
+    {seven_cell}
+    <button class="d" data-digit="8" type="button">8</button>
+    <button class="d" data-digit="9" type="button">9</button>
+    <button class="o" data-k="×" type="button">×</button>
+    <button class="d" data-digit="4" type="button">4</button>
+    <button class="d" data-digit="5" type="button">5</button>
+    <button class="d" data-digit="6" type="button">6</button>
+    <button class="o" data-k="−" type="button">−</button>
+    <button class="d" data-digit="1" type="button">1</button>
+    <button class="d" data-digit="2" type="button">2</button>
+    <button class="d" data-digit="3" type="button">3</button>
+    <button class="o" data-k="+" type="button">+</button>
+    <button class="d zero" data-digit="0" type="button">0</button>
+    <button class="d" data-k="." type="button">,</button>
+    <button class="o" data-k="=" type="button">=</button>
+  </div>
+</div>
+</body>
+</html>"""
+
+
+class CalculatorAdapter:
+    """Deterministic adapter for the calculator scenario (writes missing-7, then fixes via edit)."""
+
+    def __init__(self, target_file: str = "index.html") -> None:
+        self.target_file = target_file
+        self._wrote = False
+
+    def __call__(self, ctx: dict[str, Any]) -> dict[str, Any]:
+        report = ctx.get("report", "")
+        if not self._wrote:
+            self._wrote = True
+            return {
+                "action": "tool_call",
+                "tool": "write",
+                "args": {"path": self.target_file, "content": calculator_page(seven=False)},
+            }
+        if "немає цифр: 7" in report:
+            return {
+                "action": "tool_call",
+                "tool": "edit",
+                "args": {"path": self.target_file, "find": SEVEN_MARKER, "replace": SEVEN_BUTTON},
+            }
+        if "усі перевірки зелені" in report:
+            return {"action": "done", "summary": "Сторінка зібрана, структура та поведінка зелені."}
+        return {
+            "action": "tool_call",
+            "tool": "edit",
+            "args": {"path": self.target_file, "find": SEVEN_MARKER, "replace": SEVEN_BUTTON},
+        }
+
+
+class WeatherAdapter:
+    """Deterministic adapter for the weather scenario (tests allowlist + stall detector)."""
+
+    WEATHER_CMD = "curl https://wttr.in/Berlin?format=3"
+
+    def __call__(self, ctx: dict[str, Any]) -> dict[str, Any]:
+        report = ctx.get("report", "")
+        if "Berlin:" in report:
+            return {"action": "done", "summary": "Погода отримана одним успішним викликом."}
+        return {
+            "action": "tool_call",
+            "tool": "bash",
+            "args": {"cmd": self.WEATHER_CMD},
+        }
