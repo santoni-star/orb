@@ -29,3 +29,7 @@ class SubagentFormatError(ObertInvariantError):
 
 class WeakValidationRulesError(ObertInvariantError):
     """Raised when generated validation_rules are empty or fail the second-pass review."""
+
+
+class BlindWriteError(ObertInvariantError):
+    """Raised when write is called repeatedly on a failing path without an intervening edit."""

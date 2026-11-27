@@ -70,9 +70,13 @@ class SubagentPlugin:
                     sub_id = f"sub_{self._counter}"
 
                 ctx.metrics.inc("subagent_calls")
+                merged_siblings = list(sibling_summaries or [])
+                for analysis in getattr(ctx, "node_analyses", []) or []:
+                    if analysis not in merged_siblings:
+                        merged_siblings.append(analysis)
                 sub_ctx = build_subagent_context(
                     node=node,
-                    sibling_summaries=sibling_summaries or [],
+                    sibling_summaries=merged_siblings,
                     tool_descriptions=tool_descriptions or {},
                 )
                 est_tokens = max(1, len(json.dumps(sub_ctx, ensure_ascii=False)) // 4)

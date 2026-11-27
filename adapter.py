@@ -192,6 +192,10 @@ class OpenAICompatibleAdapter:
             if ctx.get("plan") and ctx["plan"].get("current"):
                 c = ctx["plan"]["current"]
                 plan_note = f"\n[Поточний вузол: {c.get('id')} ({c.get('status')}) — {c.get('title')}]"
+            fixes = ctx.get("потрібно виправити") or []
+            if fixes:
+                fix_lines = "\n".join(f"- {f.get('fix_instruction', '')}" for f in fixes[:6])
+                plan_note += f"\n[Потрібно виправити]\n{fix_lines}"
             tool_content = (report if not hints else f"{report}\nHints: {'; '.join(hints)}") + plan_note
             self._messages.append({
                 "role": "tool",

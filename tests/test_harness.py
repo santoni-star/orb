@@ -938,7 +938,7 @@ class TestFileLocksStage3(unittest.TestCase):
 
 
 class TestStatAndSummaryStage4_5(unittest.TestCase):
-    def test_stat_returns_5_lines(self) -> None:
+    def test_stat_returns_6_lines(self) -> None:
         from tui import format_stat_lines
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "stat.jsonl"
@@ -948,12 +948,14 @@ class TestStatAndSummaryStage4_5(unittest.TestCase):
                 "calc", plugins_dir=PLUGINS_DIR, validate_path="index.html", validate_profile="calculator"
             )
             lines = format_stat_lines(log, ctx.metrics.snapshot(), last_elapsed_s=1.2)
-            self.assertEqual(len(lines), 5)
+            self.assertEqual(len(lines), 6)
             self.assertIn("Задача", lines[0])
             self.assertIn("Субагенти", lines[1])
             self.assertIn("Плагіни", lines[2])
             self.assertIn("JSONL", lines[3])
             self.assertIn("Правила", lines[4])
+            self.assertIn("blind_writes", lines[5])
+            self.assertIn("node_analyses", lines[5])
 
     def test_session_summary_written_and_aggregated(self) -> None:
         from harness import LOG_VERSION, aggregate_session_summaries
@@ -1075,6 +1077,152 @@ class TestDynamicValidationRules(unittest.TestCase):
             self.assertEqual(res["status"], "done")
             self.assertEqual(res["plan"]["children"][0]["status"], "skipped")
             self.assertEqual(res["plan"]["children"][1]["status"], "done")
+
+
+class TestSelfCorrectionStage(unittest.TestCase):
+    def test_failed_rule_contains_fix_instruction(self) -> None:
+        from validators import RuleValidator
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "bad.html"
+            p.write_text("<html><body><h1>No form</h1></body></html>", encoding="utf-8")
+            rv = RuleValidator(p, [{"type": "exists", "target": "#tx-form", "expected": "true"}])
+            ok, results = rv.validate()
+            self.assertFalse(ok)
+            self.assertIsNotNone(results[0].failed_rule)
+            d = results[0].failed_rule.to_dict()
+            self.assertIn("tx-form", d["fix_instruction"])
+            self.assertIn("edit", d["fix_instruction"])
+
+    def test_blind_write_error_on_second_write_without_edit(self) -> None:
+        from plan_tree import PlanNode
+        with tempfile.TemporaryDirectory() as tmp:
+            root = PlanNode(
+                id="root",
+                title="Page",
+                status="in_progress",
+                validation_rules=[{"type": "exists", "target": "#tx-form", "expected": "true"}],
+            )
+            ctx = Context(workdir=Path(tmp), mcp_servers={})
+            h = Harness(ctx)
+            step = {"n": 0}
+
+            def adapter(p: dict) -> dict:
+                step["n"] += 1
+                if step["n"] in (1, 2):
+                    # Second blind write without edit must be blocked with BlindWriteError
+                    return {"action": "tool_call", "tool": "write", "args": {"path": "a.html", "content": f"<div>{step['n']}</div>"}}
+                self.assertIn("BlindWriteError", p["report"])
+                return {"action": "done"}
+
+            res = Orchestrator(h, adapter, max_steps=4, stall_threshold=5).run("page", plugins_dir=PLUGINS_DIR, plan_root=root)
+            self.assertEqual(res["metrics"]["blind_writes"], 1)
+
+    def test_node_analysis_logged_after_max_retries(self) -> None:
+        from plan_tree import PlanNode
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "na.jsonl"
+            root = PlanNode(
+                id="root",
+                title="Root",
+                status="in_progress",
+                children=[
+                    PlanNode(id="n1", title="FailNode", validation_rules=[{"type": "exists", "target": "#ok", "expected": "true"}]),
+                    PlanNode(id="n2", title="NextNode", validation_rules=[{"type": "exists", "target": "#y", "expected": "true"}]),
+                ],
+            )
+            ctx = Context(workdir=Path(tmp), mcp_servers={}, logger=JsonlLogger(log))
+            h = Harness(ctx)
+            idx = {"n": 0}
+
+            def adapter(p: dict) -> dict:
+                if p.get("action_request") == "node_analysis":
+                    return {"analysis": "Не додано id='ok' у розмітку."}
+                idx["n"] += 1
+                cur = p["plan"]["current"]
+                if cur["id"] == "n1":
+                    return {"action": "tool_call", "tool": "read", "args": {"path": f"missing_{idx['n']}.txt"}}
+                return {"action": "tool_call", "tool": "write", "args": {"path": "b.html", "content": "<div id='y'>ok</div>"}}
+
+            res = Orchestrator(h, adapter, max_steps=12, stall_threshold=5).run(
+                "na", plugins_dir=PLUGINS_DIR, plan_root=root, max_node_retries=2
+            )
+            self.assertEqual(res["status"], "done")
+            self.assertEqual(res["metrics"]["node_analyses"], 1)
+            events = JsonlLogger.read_migrated(log)
+            na_events = [e for e in events if e["kind"] == "node_analysis"]
+            self.assertEqual(len(na_events), 1)
+            self.assertIn("id='ok'", na_events[0]["detail"])
+
+    def test_parent_context_of_next_node_and_subagent_receives_node_analysis(self) -> None:
+        from plan_tree import PlanNode
+        with tempfile.TemporaryDirectory() as tmp:
+            root = PlanNode(
+                id="root",
+                title="Root",
+                status="in_progress",
+                children=[
+                    PlanNode(id="n1", title="FailNode"),
+                    PlanNode(id="n2", title="SubNode"),
+                ],
+            )
+            ctx = Context(workdir=Path(tmp), mcp_servers={})
+            h = Harness(ctx)
+            idx = {"n": 0}
+            captured_parent_ctx = {}
+            captured_sub_ctx = {}
+
+            def adapter(p: dict) -> dict:
+                if p.get("action_request") == "node_analysis":
+                    return {"analysis": "ANALYSIS_FROM_N1"}
+                idx["n"] += 1
+                cur = p["plan"]["current"]
+                if cur["id"] == "n1":
+                    return {"action": "tool_call", "tool": "read", "args": {"path": f"m_{idx['n']}.txt"}}
+                captured_parent_ctx["val"] = p.get("parent_context", [])
+                ctx.run_subagent(cur, lambda sc: (captured_sub_ctx.update(sc) or {"status": "done", "result": "ok", "files_touched": []}))
+                return {"action": "done"}
+
+            res = Orchestrator(h, adapter, max_steps=10, stall_threshold=5).run(
+                "ctx", plugins_dir=PLUGINS_DIR, plan_root=root, max_node_retries=1
+            )
+            self.assertEqual(res["status"], "done")
+            self.assertTrue(any("ANALYSIS_FROM_N1" in x for x in captured_parent_ctx["val"]))
+            self.assertTrue(any("ANALYSIS_FROM_N1" in x for x in captured_sub_ctx.get("parent_context", [])))
+
+    def test_stat_and_session_summary_include_blind_writes_and_node_analyses(self) -> None:
+        from harness import aggregate_session_summaries
+        from plan_tree import PlanNode
+        from tui import format_stat_lines
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "bw_na.jsonl"
+            root = PlanNode(
+                id="root",
+                title="Root",
+                status="in_progress",
+                children=[
+                    PlanNode(id="n1", title="N1", validation_rules=[{"type": "exists", "target": "#z", "expected": "true"}]),
+                ],
+            )
+            ctx = Context(workdir=Path(tmp), mcp_servers={}, logger=JsonlLogger(log))
+            h = Harness(ctx)
+            step = {"n": 0}
+
+            def adapter(p: dict) -> dict:
+                if p.get("action_request") == "node_analysis":
+                    return {"analysis": "забули #z"}
+                step["n"] += 1
+                return {"action": "tool_call", "tool": "write", "args": {"path": "a.html", "content": f"<div>{step['n']}</div>"}}
+
+            Orchestrator(h, adapter, max_steps=6, stall_threshold=5).run(
+                "bw", plugins_dir=PLUGINS_DIR, plan_root=root, max_node_retries=1
+            )
+            agg = aggregate_session_summaries(log)
+            self.assertGreaterEqual(agg["blind_writes"], 1)
+            self.assertEqual(agg["node_analyses"], 1)
+            stat = format_stat_lines(log, ctx.metrics.snapshot(), last_elapsed_s=0.5)
+            self.assertEqual(len(stat), 6)
+            self.assertIn("blind_writes=", stat[5])
+            self.assertIn("node_analyses=1", stat[5])
 
     def test_session_summary_tracks_validation_rule_events(self) -> None:
         from harness import aggregate_session_summaries

@@ -52,10 +52,12 @@ class CheckPlugin:
                 ok = s_ok and b_ok
 
             failures = [r.detail for r in all_results if not r.ok]
+            failed_rules = [r.failed_rule.to_dict() for r in all_results if not r.ok and r.failed_rule is not None]
             summary = "усі перевірки зелені" if ok else "; ".join(failures)
             return {
                 "ok": ok,
                 "summary": summary,
+                "failed_rules": failed_rules,
                 "details": [{"name": r.name, "ok": r.ok, "detail": r.detail} for r in all_results],
             }
 

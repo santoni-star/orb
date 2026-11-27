@@ -9,10 +9,27 @@ from typing import Any, Callable
 
 
 @dataclass
+class FailedRule:
+    rule: dict[str, Any]
+    expected: Any
+    actual: Any
+    fix_instruction: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "rule": self.rule,
+            "expected": self.expected,
+            "actual": self.actual,
+            "fix_instruction": self.fix_instruction,
+        }
+
+
+@dataclass
 class CheckResult:
     ok: bool
     name: str
     detail: str
+    failed_rule: FailedRule | None = None
 
 
 @dataclass
@@ -315,8 +332,15 @@ class RuleValidator:
                 if matches:
                     results.append(CheckResult(True, label, f"елемент '{target}' знайдено"))
                 else:
+                    if target.startswith("#"):
+                        fix = f"Додай елемент із id=\"{target[1:]}\" (наприклад <div id=\"{target[1:]}\"></div>) у <body> файлу {self.path.name} через edit."
+                    elif target.startswith("."):
+                        fix = f"Додай елемент із class=\"{target[1:]}\" у <body> файлу {self.path.name} через edit."
+                    else:
+                        fix = f"Додай тег <{target}> у файл {self.path.name} через edit."
+                    fr = FailedRule(rule=rule, expected=expected or "наявність", actual="відсутній", fix_instruction=fix)
                     results.append(
-                        CheckResult(False, label, f"Fail {rtype}({target}): очікувалось {expected or 'наявність'}, отримано відсутній")
+                        CheckResult(False, label, f"Fail {rtype}({target}): очікувалось {expected or 'наявність'}, отримано відсутній", failed_rule=fr)
                     )
             elif rtype == "contains":
                 matches = _select_nodes(dom, target) if target else []
@@ -325,8 +349,11 @@ class RuleValidator:
                 if exp_str in haystack:
                     results.append(CheckResult(True, label, f"містить '{exp_str}'"))
                 else:
+                    where = f"усередину '{target}'" if target else f"у файл {self.path.name}"
+                    fix = f"Встав рядок {exp_str!r} {where} через edit."
+                    fr = FailedRule(rule=rule, expected=exp_str, actual=haystack[:80], fix_instruction=fix)
                     results.append(
-                        CheckResult(False, label, f"Fail {rtype}({target}): очікувалось {exp_str!r}, отримано {haystack[:80]!r}")
+                        CheckResult(False, label, f"Fail {rtype}({target}): очікувалось {exp_str!r}, отримано {haystack[:80]!r}", failed_rule=fr)
                     )
             elif rtype == "equals":
                 matches = _select_nodes(dom, target)
@@ -335,8 +362,10 @@ class RuleValidator:
                 if actual == exp_str:
                     results.append(CheckResult(True, label, f"значення '{actual}'"))
                 else:
+                    fix = f"Зміни текст елемента '{target}' на {exp_str!r} через edit."
+                    fr = FailedRule(rule=rule, expected=exp_str, actual=actual, fix_instruction=fix)
                     results.append(
-                        CheckResult(False, label, f"Fail {rtype}({target}): очікувалось {exp_str!r}, отримано {actual!r}")
+                        CheckResult(False, label, f"Fail {rtype}({target}): очікувалось {exp_str!r}, отримано {actual!r}", failed_rule=fr)
                     )
             elif rtype == "click_equals":
                 seq = target if isinstance(rule.get("target"), list) else [s.strip() for s in target.split(",") if s.strip()]
@@ -345,10 +374,13 @@ class RuleValidator:
                 if ok and actual == exp_str:
                     results.append(CheckResult(True, label, f"{''.join(seq)} -> {actual}"))
                 else:
+                    fix = f"Виправ кнопки або обробник кліків у #keys/#d, щоб послідовність {''.join(seq)!r} повертала {exp_str!r}."
+                    fr = FailedRule(rule=rule, expected=exp_str, actual=actual, fix_instruction=fix)
                     results.append(
-                        CheckResult(False, label, f"Fail {rtype}({target}): очікувалось {exp_str!r}, отримано {actual!r}")
+                        CheckResult(False, label, f"Fail {rtype}({target}): очікувалось {exp_str!r}, отримано {actual!r}", failed_rule=fr)
                     )
             else:
-                results.append(CheckResult(False, label, f"Fail {rtype}({target}): невідомий тип правила"))
+                fr = FailedRule(rule=rule, expected=expected, actual="unknown_type", fix_instruction=f"Використай один із типів: exists, contains, equals, click_equals.")
+                results.append(CheckResult(False, label, f"Fail {rtype}({target}): невідомий тип правила", failed_rule=fr))
 
         return all(r.ok for r in results), results
