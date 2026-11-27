@@ -257,7 +257,7 @@ def format_stat_lines(
             name = str(ev.get("title", "unknown"))
             err_counts[name] = err_counts.get(name, 0) + 1
     top_err = max(err_counts.items(), key=lambda kv: kv[1])[0] if err_counts else "—"
-    stalls = int(metrics.get("stalls", 0)) + agg.get("stalls", 0)
+    stalls = agg["stalls"] if agg["sessions"] else int(metrics.get("stalls", 0))
     line3 = f"3. Плагіни   : часті падіння={top_err} ({err_counts.get(top_err, 0)}), stall-и={stalls}"
 
     # Line 4: JSONL session totals

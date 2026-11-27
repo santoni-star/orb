@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-VALID_STATUSES = ("pending", "in_progress", "done", "failed")
+VALID_STATUSES = ("pending", "in_progress", "done", "failed", "skipped")
 VALID_RULE_TYPES = ("exists", "contains", "equals", "click_equals")
 
 

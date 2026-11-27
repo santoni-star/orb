@@ -174,6 +174,8 @@ class OpenAICompatibleAdapter:
     def build_payload(self, ctx: dict[str, Any]) -> dict[str, Any]:
         if not self._messages:
             self.reset_turn(str(ctx.get("task", "")))
+            if ctx.get("plan"):
+                self._messages[1]["content"] += "\n\n[План]\n" + json.dumps(ctx["plan"], ensure_ascii=False)
         elif self._last_tool_call_id is not None:
             report = str(ctx.get("report", ""))
             short_summary = report.splitlines()[0][:120] if report else "ok"
@@ -184,7 +186,11 @@ class OpenAICompatibleAdapter:
                 dropped = len(report) - self.MAX_TOOL_RESULT_CHARS
                 report = f"{report[:self.MAX_TOOL_RESULT_CHARS]}\n[... обрізано {dropped} символів для економії токенів]"
             hints = ctx.get("hints") or []
-            tool_content = report if not hints else f"{report}\nHints: {'; '.join(hints)}"
+            plan_note = ""
+            if ctx.get("plan") and ctx["plan"].get("current"):
+                c = ctx["plan"]["current"]
+                plan_note = f"\n[Поточний вузол: {c.get('id')} ({c.get('status')}) — {c.get('title')}]"
+            tool_content = (report if not hints else f"{report}\nHints: {'; '.join(hints)}") + plan_note
             self._messages.append({
                 "role": "tool",
                 "tool_call_id": self._last_tool_call_id,

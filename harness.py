@@ -520,7 +520,7 @@ class Orchestrator:
     def _promote_done_ancestors(plan_root: PlanNode, node_id: str, ctx: Context) -> None:
         chain = plan_root.path_to(node_id) or []
         for ancestor in reversed(chain[:-1]):
-            if ancestor.all_children_done() and ancestor.status != "done":
+            if ancestor.children and all(c.status in ("done", "skipped") for c in ancestor.children) and ancestor.status != "done":
                 old = ancestor.status
                 ancestor.set_status("done")
                 Orchestrator._log_plan_event(
@@ -539,12 +539,14 @@ class Orchestrator:
         use_plan: bool = False,
         resume_from: str | Path | None = None,
         review_rules: bool = False,
+        max_node_retries: int = 3,
     ) -> dict[str, Any]:
         ctx = self.harness.ctx
         status = "running"
         steps = 0
         report = ""
         reviewed_rule_nodes: set[str] = set()
+        node_failures: dict[str, int] = {}
 
         if resume_from is not None:
             restored_root, _, flat_steps = PlanMigrator.from_jsonl(resume_from)
@@ -890,11 +892,22 @@ class Orchestrator:
                         for bid in collapsed:
                             self._log_plan_event(ctx, "compact_branch", f"Згорнуто гілку {bid}", node_id=bid)
                     else:
-                        active_node.set_status("failed")
-                        self._log_plan_event(
-                            ctx, "status", f"{active_node.id} -> failed", report,
-                            node_id=active_node.id, **{"from": old, "to": "failed"}, error=report,
-                        )
+                        node_failures[active_node.id] = node_failures.get(active_node.id, 0) + 1
+                        if node_failures[active_node.id] > max_node_retries:
+                            active_node.set_status("skipped")
+                            ctx.metrics.inc("nodes_skipped")
+                            self._log_plan_event(
+                                ctx, "status", f"{active_node.id} -> skipped",
+                                f"Перевищено {max_node_retries} невдалі спроби: {report}",
+                                node_id=active_node.id, **{"from": old, "to": "skipped"}, error=report,
+                            )
+                            self._promote_done_ancestors(plan_root, active_node.id, ctx)
+                        else:
+                            active_node.set_status("failed")
+                            self._log_plan_event(
+                                ctx, "status", f"{active_node.id} -> failed", report,
+                                node_id=active_node.id, **{"from": old, "to": "failed"}, error=report,
+                            )
         finally:
             self.harness.teardown()
             elapsed_run = round(time.monotonic() - run_t0, 3)
