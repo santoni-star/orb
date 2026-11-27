@@ -14,6 +14,7 @@ class FailedRule:
     expected: Any
     actual: Any
     fix_instruction: str
+    admitted: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -21,6 +22,7 @@ class FailedRule:
             "expected": self.expected,
             "actual": self.actual,
             "fix_instruction": self.fix_instruction,
+            "admitted": self.admitted,
         }
 
 

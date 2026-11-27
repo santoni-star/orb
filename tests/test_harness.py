@@ -938,7 +938,7 @@ class TestFileLocksStage3(unittest.TestCase):
 
 
 class TestStatAndSummaryStage4_5(unittest.TestCase):
-    def test_stat_returns_6_lines(self) -> None:
+    def test_stat_returns_7_lines(self) -> None:
         from tui import format_stat_lines
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "stat.jsonl"
@@ -948,7 +948,7 @@ class TestStatAndSummaryStage4_5(unittest.TestCase):
                 "calc", plugins_dir=PLUGINS_DIR, validate_path="index.html", validate_profile="calculator"
             )
             lines = format_stat_lines(log, ctx.metrics.snapshot(), last_elapsed_s=1.2)
-            self.assertEqual(len(lines), 6)
+            self.assertEqual(len(lines), 7)
             self.assertIn("Задача", lines[0])
             self.assertIn("Субагенти", lines[1])
             self.assertIn("Плагіни", lines[2])
@@ -956,6 +956,8 @@ class TestStatAndSummaryStage4_5(unittest.TestCase):
             self.assertIn("Правила", lines[4])
             self.assertIn("blind_writes", lines[5])
             self.assertIn("node_analyses", lines[5])
+            self.assertIn("admitted_rules", lines[6])
+            self.assertIn("resolved_by_edit", lines[6])
 
     def test_session_summary_written_and_aggregated(self) -> None:
         from harness import LOG_VERSION, aggregate_session_summaries
@@ -1220,9 +1222,110 @@ class TestSelfCorrectionStage(unittest.TestCase):
             self.assertGreaterEqual(agg["blind_writes"], 1)
             self.assertEqual(agg["node_analyses"], 1)
             stat = format_stat_lines(log, ctx.metrics.snapshot(), last_elapsed_s=0.5)
-            self.assertEqual(len(stat), 6)
+            self.assertEqual(len(stat), 7)
             self.assertIn("blind_writes=", stat[5])
             self.assertIn("node_analyses=1", stat[5])
+
+
+class TestAdmittedToolCallStage(unittest.TestCase):
+    def test_admitting_error_on_write_without_failed_id(self) -> None:
+        from plan_tree import PlanNode
+        with tempfile.TemporaryDirectory() as tmp:
+            root = PlanNode(
+                id="root",
+                title="Page",
+                status="in_progress",
+                validation_rules=[{"type": "exists", "target": "#tx-form", "expected": "true"}],
+            )
+            ctx = Context(workdir=Path(tmp), mcp_servers={})
+            h = Harness(ctx)
+            step = {"n": 0}
+
+            def adapter(p: dict) -> dict:
+                step["n"] += 1
+                if step["n"] == 1:
+                    return {"action": "tool_call", "tool": "write", "args": {"path": "a.html", "content": "<div>1</div>"}}
+                if step["n"] == 2:
+                    # Write to another path without mentioning failed id -> AdmittingError
+                    return {"action": "tool_call", "tool": "write", "args": {"path": "other.html", "content": "<div>2</div>"}}
+                self.assertIn("AdmittingError", p["report"])
+                return {"action": "done"}
+
+            res = Orchestrator(h, adapter, max_steps=4, stall_threshold=5).run("page", plugins_dir=PLUGINS_DIR, plan_root=root)
+            self.assertEqual(res["metrics"]["admitting_errors"], 1)
+
+    def test_edit_with_matching_id_resolves_admitted_rule(self) -> None:
+        from plan_tree import PlanNode
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "adm_ok.jsonl"
+            root = PlanNode(
+                id="root",
+                title="Page",
+                status="in_progress",
+                validation_rules=[{"type": "exists", "target": "#tx-form", "expected": "true"}],
+            )
+            ctx = Context(workdir=Path(tmp), mcp_servers={}, logger=JsonlLogger(log))
+            h = Harness(ctx)
+            step = {"n": 0}
+
+            def adapter(p: dict) -> dict:
+                step["n"] += 1
+                if step["n"] == 1:
+                    return {"action": "tool_call", "tool": "write", "args": {"path": "a.html", "content": "<!--SLOT-->"}}
+                if step["n"] == 2:
+                    return {"action": "tool_call", "tool": "read", "args": {"path": "a.html"}}
+                return {"action": "tool_call", "tool": "edit", "args": {"path": "a.html", "find": "<!--SLOT-->", "replace": "<form id='tx-form'></form>"}}
+
+            res = Orchestrator(h, adapter, max_steps=5, stall_threshold=5).run("page", plugins_dir=PLUGINS_DIR, plan_root=root)
+            self.assertEqual(res["status"], "done")
+            self.assertEqual(res["metrics"]["resolved_by_edit"], 1)
+            self.assertEqual(res["metrics"]["admitted_rules"], 0)
+            events = JsonlLogger.read_migrated(log)
+            self.assertTrue(any(e["kind"] == "admitted_rule_event" for e in events))
+
+    def test_edit_with_wrong_id_keeps_rule_admitted(self) -> None:
+        from harness import AdmittedToolCall
+        gate = AdmittedToolCall()
+        gate.admit([{"rule": {"type": "exists", "target": "#tx-form", "expected": "true"}}], step=1)
+        resolved, err = gate.check_and_resolve(
+            "edit",
+            {"path": "a.html", "find": "old", "replace": "<div id='wrong-id'></div>"},
+            step=2,
+            tool_call_id="tc_2",
+        )
+        self.assertIsNone(err)
+        self.assertEqual(resolved, [])
+        self.assertEqual(len(gate.active_rules), 1)
+        self.assertTrue(gate.active_rules[0]["admitted"])
+
+    def test_average_resolution_steps_computed_correctly(self) -> None:
+        from harness import aggregate_session_summaries
+        from plan_tree import PlanNode
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "avg.jsonl"
+            root = PlanNode(
+                id="root",
+                title="Page",
+                status="in_progress",
+                validation_rules=[{"type": "exists", "target": "#tx-form", "expected": "true"}],
+            )
+            ctx = Context(workdir=Path(tmp), mcp_servers={}, logger=JsonlLogger(log))
+            h = Harness(ctx)
+            step = {"n": 0}
+
+            def adapter(_p: dict) -> dict:
+                step["n"] += 1
+                if step["n"] == 1:
+                    return {"action": "tool_call", "tool": "write", "args": {"path": "a.html", "content": "<!--SLOT-->"}}
+                if step["n"] == 2:
+                    return {"action": "tool_call", "tool": "read", "args": {"path": "a.html"}}
+                return {"action": "tool_call", "tool": "edit", "args": {"path": "a.html", "find": "<!--SLOT-->", "replace": "<form id='tx-form'></form>"}}
+
+            Orchestrator(h, adapter, max_steps=5).run("page", plugins_dir=PLUGINS_DIR, plan_root=root)
+            agg = aggregate_session_summaries(log)
+            # Failed at step 1, resolved by edit at step 3 -> 3 - 1 = 2.0 steps
+            self.assertEqual(agg["resolved_by_edit"], 1)
+            self.assertEqual(agg["average_resolution_steps"], 2.0)
 
     def test_session_summary_tracks_validation_rule_events(self) -> None:
         from harness import aggregate_session_summaries

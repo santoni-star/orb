@@ -277,7 +277,13 @@ def format_stat_lines(
     bw = int(metrics.get("blind_writes", 0)) or agg["blind_writes"]
     na = int(metrics.get("node_analyses", 0)) or agg["node_analyses"]
     line6 = f"6. Гігієна   : blind_writes={bw}, node_analyses={na}"
-    return [line1, line2, line3, line4, line5, line6]
+
+    # Line 7: Admitted rules stats
+    adm = int(metrics.get("admitted_rules", 0))
+    res_edit = int(metrics.get("resolved_by_edit", 0)) or agg.get("resolved_by_edit", 0)
+    avg_res = agg.get("average_resolution_steps", 0.0)
+    line7 = f"7. Допуск    : admitted_rules={adm}, resolved_by_edit={res_edit}, avg_steps={avg_res}"
+    return [line1, line2, line3, line4, line5, line6, line7]
 
 
 def _term_size() -> tuple[int, int]:

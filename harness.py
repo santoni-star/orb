@@ -21,6 +21,7 @@ import time
 from typing import Any, Callable, Protocol, runtime_checkable
 
 from errors import (
+    AdmittingError,
     BackupMissingError,
     BlindWriteError,
     EditWithoutReadError,
@@ -492,6 +493,89 @@ class Harness:
         return torn_down
 
 
+class AdmittedToolCall:
+    """Gates tool calls when failed validation rules are active/admitted."""
+
+    def __init__(self) -> None:
+        self.active_rules: list[dict[str, Any]] = []
+        self.resolution_steps: list[int] = []
+
+    def admit(self, failed_rules: list[dict[str, Any]], step: int) -> None:
+        self.active_rules = []
+        for idx, r in enumerate(failed_rules):
+            rule_spec = r.get("rule") or {}
+            target = str(rule_spec.get("target", ""))
+            rule_id = f"{rule_spec.get('type', 'rule')}:{target or idx}"
+            entry = dict(r)
+            entry["admitted"] = True
+            entry["rule_id"] = rule_id
+            entry["failed_step"] = step
+            self.active_rules.append(entry)
+
+    @staticmethod
+    def _tokens_for_rule(entry: dict[str, Any]) -> list[str]:
+        rule_spec = entry.get("rule") or {}
+        target = str(rule_spec.get("target", "")).strip()
+        tokens: list[str] = []
+        if target:
+            tokens.append(target)
+            stripped = target.lstrip("#.")
+            if stripped and stripped != target:
+                tokens.append(stripped)
+        exp = str(rule_spec.get("expected", "")).strip()
+        if exp and exp != "true":
+            tokens.append(exp)
+        return tokens
+
+    def check_and_resolve(
+        self,
+        tool_name: str,
+        tool_args: dict[str, Any],
+        step: int,
+        tool_call_id: str,
+    ) -> tuple[list[dict[str, Any]], str | None]:
+        """Validate tool_call against admitted rules. Returns (resolved_events, error_msg)."""
+        if not self.active_rules:
+            return [], None
+
+        args_blob = json.dumps(tool_args, ensure_ascii=False)
+        if tool_name != "edit":
+            mentions_any = any(
+                tok in args_blob
+                for entry in self.active_rules
+                for tok in self._tokens_for_rule(entry)
+            )
+            if not mentions_any:
+                return [], "AdmittingError: цей виклик не адресований до failed правила"
+            return [], None
+
+        resolved: list[dict[str, Any]] = []
+        remaining: list[dict[str, Any]] = []
+        for entry in self.active_rules:
+            tokens = self._tokens_for_rule(entry)
+            if any(tok in args_blob for tok in tokens):
+                entry["admitted"] = False
+                delta = max(1, step - int(entry.get("failed_step", step)))
+                self.resolution_steps.append(delta)
+                resolved.append({
+                    "rule_id": entry["rule_id"],
+                    "tool_call_id": tool_call_id,
+                    "resolution_steps": delta,
+                })
+            else:
+                remaining.append(entry)
+        self.active_rules = remaining
+        return resolved, None
+
+    def clear(self) -> None:
+        self.active_rules.clear()
+
+    def average_resolution_steps(self) -> float:
+        if not self.resolution_steps:
+            return 0.0
+        return round(sum(self.resolution_steps) / len(self.resolution_steps), 2)
+
+
 class Orchestrator:
     """Stage 5: Runs the model-tool-validator loop until green, stall, circuit-break, or budget exhaustion."""
 
@@ -588,6 +672,7 @@ class Orchestrator:
         node_failures: dict[str, int] = {}
         unaddressed_failed_paths: set[str] = set()
         pending_fixes: list[dict[str, Any]] = []
+        admitted = AdmittedToolCall()
 
         if resume_from is not None:
             restored_root, _, flat_steps = PlanMigrator.from_jsonl(resume_from)
@@ -847,6 +932,10 @@ class Orchestrator:
                     )
                     if plan_root is not None and active_node is not None:
                         old = active_node.status
+                        pending_fixes.clear()
+                        unaddressed_failed_paths.clear()
+                        admitted.clear()
+                        ctx.metrics.counters["admitted_rules"] = 0
                         active_node.set_status("skipped")
                         ctx.metrics.inc("nodes_skipped")
                         self._log_plan_event(
@@ -901,6 +990,8 @@ class Orchestrator:
                                 ctx.logger.log("task", "node_analysis", f"Аналіз збою {active_node.id}", analysis_text)
                                 pending_fixes.clear()
                                 unaddressed_failed_paths.clear()
+                                admitted.clear()
+                                ctx.metrics.counters["admitted_rules"] = 0
                                 old = active_node.status
                                 active_node.set_status("skipped")
                                 ctx.metrics.inc("nodes_skipped")
@@ -910,6 +1001,25 @@ class Orchestrator:
                                 )
                                 self._promote_done_ancestors(plan_root, active_node.id, ctx)
                         continue
+
+                # AdmittedToolCall gate: reject non-edit calls that do not reference any failed rule id
+                # (allow `read` on the failing file itself since `edit` requires `read` first)
+                tool_call_id = f"tc_{steps}"
+                is_read_of_failed = (
+                    tool_name == "read"
+                    and str(ctx.resolve_path(str(tool_args.get("path", "")))) in unaddressed_failed_paths
+                )
+                if is_read_of_failed:
+                    resolved_admitted, admit_err = [], None
+                else:
+                    resolved_admitted, admit_err = admitted.check_and_resolve(tool_name, tool_args, steps, tool_call_id)
+                if admit_err is not None:
+                    ctx.metrics.inc("admitting_errors")
+                    ctx.metrics.inc("tool_errors")
+                    report = admit_err
+                    ctx.logger.log("task", "tool_error", tool_name, admit_err)
+                    ctx.history.append({"step": steps, "tool": tool_name, "ok": False, "report": admit_err})
+                    continue
 
                 tool_fn = ctx.services.get(tool_name)
                 if tool_fn is None:
@@ -941,6 +1051,16 @@ class Orchestrator:
                     self.circuit_breaker.record_success(tool_name)
                     if tool_name == "edit" and tool_args.get("path"):
                         unaddressed_failed_paths.discard(str(ctx.resolve_path(str(tool_args["path"]))))
+                    for res_ev in resolved_admitted:
+                        ctx.metrics.inc("resolved_by_edit")
+                        ctx.logger.log(
+                            "task",
+                            "admitted_rule_event",
+                            f"resolved {res_ev['rule_id']}",
+                            f"tool_call_id={res_ev['tool_call_id']}, steps={res_ev['resolution_steps']}",
+                            data=res_ev,
+                        )
+                    ctx.metrics.counters["admitted_rules"] = len(admitted.active_rules)
                 else:
                     report = outcome["error"]
                     ctx.metrics.inc("tool_errors")
@@ -1027,9 +1147,13 @@ class Orchestrator:
                         ctx.metrics.inc("checks_passed" if details["ok"] else "checks_failed")
                         if details["ok"]:
                             pending_fixes.clear()
+                            admitted.clear()
+                            ctx.metrics.counters["admitted_rules"] = 0
                             unaddressed_failed_paths.discard(str(ctx.resolve_path(target_to_check)))
                         else:
                             pending_fixes = list(details.get("failed_rules") or [])
+                            admitted.admit(pending_fixes, step=steps)
+                            ctx.metrics.counters["admitted_rules"] = len(admitted.active_rules)
                             unaddressed_failed_paths.add(str(ctx.resolve_path(target_to_check)))
                         for idx_r, r_item in enumerate(details.get("details") or []):
                             rule_obj = (
@@ -1060,6 +1184,9 @@ class Orchestrator:
 
                 if plan_root is not None and active_node is not None:
                     old = active_node.status
+                    if tool_name == "read" and admitted.active_rules:
+                        # Reading the failing file is a preparatory step; keep node active until edit + validation.
+                        continue
                     if step_ok:
                         active_node.set_status("done")
                         self._log_plan_event(
@@ -1102,6 +1229,8 @@ class Orchestrator:
                             )
                             pending_fixes.clear()
                             unaddressed_failed_paths.clear()
+                            admitted.clear()
+                            ctx.metrics.counters["admitted_rules"] = 0
                             active_node.set_status("skipped")
                             ctx.metrics.inc("nodes_skipped")
                             self._log_plan_event(
@@ -1138,6 +1267,9 @@ class Orchestrator:
                 "rules_rejected": int(snap.get("rules_rejected", 0)),
                 "blind_writes": int(snap.get("blind_writes", 0)),
                 "node_analyses": int(snap.get("node_analyses", 0)),
+                "admitted_rules": len(admitted.active_rules),
+                "resolved_by_edit": int(snap.get("resolved_by_edit", 0)),
+                "average_resolution_steps": admitted.average_resolution_steps(),
                 "elapsed_s": elapsed_run,
             }
             ctx.logger.log(
@@ -1181,8 +1313,12 @@ def aggregate_session_summaries(log_path_or_events: str | Path | list[dict[str, 
         "rules_rejected": 0,
         "blind_writes": 0,
         "node_analyses": 0,
+        "admitted_rules": 0,
+        "resolved_by_edit": 0,
+        "average_resolution_steps": 0.0,
         "elapsed_s": 0.0,
     }
+    avg_steps_list: list[float] = []
     for ev in events:
         if ev.get("kind") != "session_summary":
             continue
@@ -1200,5 +1336,12 @@ def aggregate_session_summaries(log_path_or_events: str | Path | list[dict[str, 
         agg["rules_rejected"] += int(data.get("rules_rejected", 0) or 0)
         agg["blind_writes"] += int(data.get("blind_writes", 0) or 0)
         agg["node_analyses"] += int(data.get("node_analyses", 0) or 0)
+        agg["admitted_rules"] = int(data.get("admitted_rules", 0) or 0)
+        agg["resolved_by_edit"] += int(data.get("resolved_by_edit", 0) or 0)
+        val_avg = float(data.get("average_resolution_steps", 0.0) or 0.0)
+        if val_avg > 0:
+            avg_steps_list.append(val_avg)
         agg["elapsed_s"] = round(agg["elapsed_s"] + float(data.get("elapsed_s", 0.0) or 0.0), 3)
+    if avg_steps_list:
+        agg["average_resolution_steps"] = round(sum(avg_steps_list) / len(avg_steps_list), 2)
     return agg
