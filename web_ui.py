@@ -357,6 +357,7 @@ def execute_run(payload: dict) -> dict:
                 plugins_dir=PLUGINS_DIR,
                 validate_path=validate_path,
                 validate_profile=validate_profile,
+                use_plan=(mode == "openai"),
             )
         except Exception as exc:
             return {

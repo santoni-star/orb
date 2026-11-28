@@ -2576,5 +2576,67 @@ class TestSelfUpdate(unittest.TestCase):
             self.assertIn(f"version_sha={old_sha}", lines[14])
 
 
+class TestStreamingLiveInputAndSubagentWiring(unittest.TestCase):
+    def test_sse_stream_emits_thinking_text_and_parses_tool_calls(self) -> None:
+        streamed: list[tuple[str, str]] = []
+        adapter = OpenAICompatibleAdapter(
+            ProviderConfig(api_key="test-key", model="gpt-test"),
+            on_stream=lambda k, c: streamed.append((k, c)),
+        )
+        payload = adapter.build_payload({"task": "hi", "tools": ["read"]})
+        self.assertTrue(payload["stream"])
+
+        sse_lines = [
+            'data: {"choices":[{"delta":{"content":"<think>plan"}}]}\n'.encode("utf-8"),
+            'data: {"choices":[{"delta":{"content":"ning</think>Привіт"}}]}\n'.encode("utf-8"),
+            'data: {"choices":[{"delta":{"content":" світ","tool_calls":[{"index":0,"id":"c1","function":{"name":"read","arguments":"{\\"path\\":\\"a.txt\\"}"}}]}}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}\n'.encode("utf-8"),
+            b"data: [DONE]\n",
+        ]
+        parsed = adapter.parse_response(adapter._parse_sse_stream(sse_lines))
+        self.assertEqual(parsed["action"], "tool_call")
+        self.assertEqual(parsed["tool"], "read")
+        self.assertEqual(parsed["args"], {"path": "a.txt"})
+        self.assertEqual(parsed["thinking"], "planning")
+        self.assertTrue(any(k == "thinking" and "plan" in c for k, c in streamed))
+        self.assertTrue(any(k == "text" and "Привіт" in c for k, c in streamed))
+
+    def test_live_on_event_callback_cancel_and_nonblocking_input_state(self) -> None:
+        import threading
+        from tui import _LiveInputState, match_slash_commands
+
+        seen_kinds: list[str] = []
+        cancel_ev = threading.Event()
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = Context(
+                workdir=Path(tmp),
+                mcp_servers={},
+                logger=JsonlLogger(Path(tmp) / "live.jsonl", on_event=lambda ev: seen_kinds.append(ev["kind"])),
+                cancelled=cancel_ev,
+            )
+            h = Harness(ctx)
+            step = {"n": 0}
+
+            def adapter(_p: dict) -> dict:
+                step["n"] += 1
+                if step["n"] == 1:
+                    return {"action": "tool_call", "tool": "write", "args": {"path": "a.txt", "content": "hi"}}
+                cancel_ev.set()
+                return {"action": "tool_call", "tool": "read", "args": {"path": "a.txt"}}
+
+            res = Orchestrator(h, adapter, max_steps=10).run("live", plugins_dir=PLUGINS_DIR)
+            self.assertEqual(res["status"], "cancelled")
+            self.assertIn("tool_call", seen_kinds)
+            self.assertIn("cancelled", seen_kinds)
+
+        inp = _LiveInputState("orb> ", [])
+        for ch in "/st":
+            self.assertIsNone(inp.handle_key(ch))
+        self.assertTrue(any(cmd == "/stop" for cmd, _ in match_slash_commands("/st")))
+        inp2 = _LiveInputState("orb> ", [])
+        for ch in "/stop":
+            inp2.handle_key(ch)
+        self.assertEqual(inp2.handle_key("ENTER"), "/stop")
+
+
 if __name__ == "__main__":
     unittest.main()

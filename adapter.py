@@ -7,7 +7,7 @@ import json
 import os
 from pathlib import Path
 import platform
-from typing import Any
+from typing import Any, Callable
 import urllib.error
 import urllib.request
 
@@ -242,7 +242,8 @@ PLAN_TOOL_ACTIONS = {"plan_tree": "plan", "add_children": "add_children", "rewri
 
 PLAN_INSTRUCTION = (
     "\n[Інструкція] Якщо поточний вузол — root без дітей, виклич plan_tree (children з id, title, description, "
-    "validation_rules). Інакше виконуй вузол інструментами. Якщо є [Потрібно виправити] або активні правила — "
+    "validation_rules). Для незалежних підзадач/файлів делегуй виконання через run_subagent(node_id). "
+    "Інакше виконуй вузол інструментами. Якщо є [Потрібно виправити] або активні правила — "
     "роби edit з посиланням на id/селектор із правила (спершу read файлу), а не повторний write."
 )
 
@@ -250,8 +251,13 @@ PLAN_INSTRUCTION = (
 class OpenAICompatibleAdapter:
     """Calls any OpenAI-compatible /chat/completions endpoint using stdlib urllib."""
 
-    def __init__(self, config: ProviderConfig) -> None:
+    def __init__(
+        self,
+        config: ProviderConfig,
+        on_stream: Callable[[str, str], None] | None = None,
+    ) -> None:
         self.config = config
+        self.on_stream = on_stream
         self._last_tool_call_id: str | None = None
         self._last_tool_name: str | None = None
         self._last_tool_args: dict[str, Any] = {}
@@ -366,7 +372,7 @@ class OpenAICompatibleAdapter:
         payload: dict[str, Any] = {
             "model": self.config.model,
             "temperature": self.config.temperature,
-            "stream": False,
+            "stream": bool(self.on_stream),
             "messages": self._messages,
         }
         if ctx.get("plan"):
@@ -455,6 +461,91 @@ class OpenAICompatibleAdapter:
             res["thinking"] = thinking
         return res
 
+    def _parse_sse_stream(self, resp: Any) -> dict[str, Any]:
+        """Consume an OpenAI-compatible SSE stream, invoking `on_stream(kind, delta)`, and return a standard completion dict."""
+        content_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        tool_calls_acc: dict[int, dict[str, Any]] = {}
+        usage: dict[str, Any] = {}
+        raw_non_sse: list[str] = []
+        in_think_tag = False
+
+        for raw_line in resp:
+            line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+            if not line:
+                continue
+            if not line.startswith("data:") and not content_parts and not reasoning_parts and not tool_calls_acc:
+                raw_non_sse.append(line)
+                continue
+            if raw_non_sse:
+                raw_non_sse.append(line)
+                continue
+            data_str = line[5:].strip()
+            if data_str == "[DONE]":
+                break
+            try:
+                chunk = json.loads(data_str)
+            except json.JSONDecodeError:
+                continue
+            if chunk.get("usage"):
+                usage = chunk["usage"]
+            choices = chunk.get("choices") or []
+            if not choices:
+                continue
+            delta = choices[0].get("delta") or {}
+
+            r_chunk = delta.get("reasoning_content") or delta.get("reasoning") or ""
+            if r_chunk:
+                reasoning_parts.append(r_chunk)
+                if self.on_stream is not None:
+                    self.on_stream("thinking", r_chunk)
+
+            c_chunk = delta.get("content") or ""
+            if c_chunk:
+                content_parts.append(c_chunk)
+                if self.on_stream is not None:
+                    # Route inline <think>...</think> tokens as thinking stream
+                    pending = c_chunk
+                    while pending:
+                        if not in_think_tag and "<think>" in pending:
+                            before, rest = pending.split("<think>", 1)
+                            if before:
+                                self.on_stream("text", before)
+                            in_think_tag = True
+                            pending = rest
+                        elif in_think_tag and "</think>" in pending:
+                            inner, rest = pending.split("</think>", 1)
+                            if inner:
+                                self.on_stream("thinking", inner)
+                            in_think_tag = False
+                            pending = rest
+                        else:
+                            self.on_stream("thinking" if in_think_tag else "text", pending)
+                            pending = ""
+
+            for tc in delta.get("tool_calls") or []:
+                idx = int(tc.get("index", 0) or 0)
+                slot = tool_calls_acc.setdefault(
+                    idx, {"id": tc.get("id") or f"call_{idx + 1}", "type": "function", "function": {"name": "", "arguments": ""}}
+                )
+                if tc.get("id"):
+                    slot["id"] = tc["id"]
+                fn = tc.get("function") or {}
+                if fn.get("name"):
+                    slot["function"]["name"] += fn["name"]
+                if fn.get("arguments"):
+                    slot["function"]["arguments"] += fn["arguments"]
+
+        if raw_non_sse:
+            return json.loads("\n".join(raw_non_sse))
+
+        message: dict[str, Any] = {"role": "assistant", "content": "".join(content_parts)}
+        if reasoning_parts:
+            message["reasoning_content"] = "".join(reasoning_parts)
+        if tool_calls_acc:
+            message["tool_calls"] = [tool_calls_acc[k] for k in sorted(tool_calls_acc)]
+        return {"choices": [{"message": message}], "usage": usage}
+
     def _post(self, payload: dict[str, Any]) -> dict[str, Any]:
         url = self.config.base_url.rstrip("/") + "/chat/completions"
         req = urllib.request.Request(
@@ -468,6 +559,8 @@ class OpenAICompatibleAdapter:
         )
         try:
             with urllib.request.urlopen(req, timeout=self.config.timeout) as resp:
+                if payload.get("stream"):
+                    return self._parse_sse_stream(resp)
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             err_body = exc.read().decode("utf-8", errors="replace")

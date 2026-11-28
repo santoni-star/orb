@@ -170,9 +170,16 @@ def cmd_run(task: str, max_steps: int, allow: list[str], verbose: bool) -> None:
         workdir = Path(tmp)
         ctx = Context(workdir=workdir, allowlist=allow, logger=JsonlLogger(workdir / "run.jsonl"), self_update=upd)
         harness = Harness(ctx=ctx)
-        adapter = OpenAICompatibleAdapter(cfg) if cfg.api_key else AutoDemoAdapter()
+        use_live = bool(cfg.api_key)
+        adapter = (
+            OpenAICompatibleAdapter(cfg, on_stream=lambda _k, chunk: print(chunk, end="", flush=True))
+            if use_live
+            else AutoDemoAdapter()
+        )
         orch = Orchestrator(harness, adapter, max_steps=max_steps)
-        res = orch.run(spec, plugins_dir=PLUGINS_DIR)
+        res = orch.run(spec, plugins_dir=PLUGINS_DIR, use_plan=use_live)
+        if use_live:
+            print()
         print_events(res, verbose=verbose)
 
 

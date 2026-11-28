@@ -7,10 +7,12 @@ Run:
 
 from __future__ import annotations
 
+from collections import deque
 from datetime import datetime
 import json
 import os
 from pathlib import Path
+import select
 import shutil
 import sys
 import tempfile
@@ -69,6 +71,7 @@ SLASH_COMMANDS: list[tuple[str, str]] = [
     ("/test", "перевірити з'єднання з API (/models)"),
     ("/timeout", "змінити таймаут запиту (/timeout 30)"),
     ("/steps", "ліміт кроків (/steps 24 або /steps 0 = без ліміту)"),
+    ("/stop", "зупинити поточне виконання"),
     ("/allow", "керувати allowlist хостів (/allow * або -)"),
     ("/openai", "перемкнути на OpenAI-сумісний режим"),
     ("/auto", "перемкнути на локальний демо-режим"),
@@ -151,81 +154,115 @@ def _read_key_posix() -> str:
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
 
 
-def read_command_line(prompt_text: str, history: list[str], dock_row: int) -> str:
-    """Interactive line editor with arrow-key navigation, history, and live `/` suggestions."""
-    if not sys.stdin.isatty():
-        return input(prompt_text).strip()
+_TERM_LOCK = threading.RLock()
 
-    buf: list[str] = []
-    cursor = 0
-    hist_idx = len(history)
-    draft = ""
 
-    def _redraw() -> None:
+def _poll_key_nonblocking(timeout: float = 0.05) -> str | None:
+    """Return a decoded keypress if available within `timeout` seconds, else None."""
+    if os.name == "nt":
+        import msvcrt
+        if msvcrt.kbhit():
+            return _read_key_windows()
+        time.sleep(timeout)
+        return None
+    ready, _, _ = select.select([sys.stdin], [], [], timeout)
+    if ready:
+        return _read_key_posix()
+    return None
+
+
+class _LiveInputState:
+    """Non-blocking line editor state shared between idle input and active background runs."""
+
+    def __init__(self, prompt_text: str, history: list[str]) -> None:
+        self.prompt_text = prompt_text
+        self.history = history
+        self.buf: list[str] = []
+        self.cursor = 0
+        self.hist_idx = len(history)
+        self.draft = ""
+
+    def redraw(self) -> None:
         width, rows = _term_size()
-        text = "".join(buf)
-        # Show live `/` suggestions on the status row (bottom line) while typing
+        dock_row = rows - 2
+        text = "".join(self.buf)
         matches = match_slash_commands(text)
         if matches:
             hint_items = "  ".join(f"{cmd} ({desc})" for cmd, desc in matches[:3])
             hint_line = f"Tab: {hint_items}"[:width]
             print(f"\033[{rows};1H\033[K{FG_CYAN}{hint_line}{RESET}", end="")
-        # Render prompt + buffer on dock_row and position cursor accurately
         visible_prompt_len = 5  # "orb> "
         max_buf = max(10, width - visible_prompt_len - 1)
         shown = text[-max_buf:] if len(text) > max_buf else text
         offset = len(text) - len(shown)
-        cur_col = visible_prompt_len + max(0, cursor - offset) + 1
-        print(f"\033[{dock_row};1H\033[K{prompt_text}{shown}\033[{dock_row};{cur_col}H", end="", flush=True)
+        cur_col = visible_prompt_len + max(0, self.cursor - offset) + 1
+        print(f"\033[{dock_row};1H\033[K{self.prompt_text}{shown}\033[{dock_row};{cur_col}H", end="", flush=True)
 
-    _redraw()
+    def handle_key(self, key: str) -> str | None:
+        if key == "ENTER":
+            submitted = "".join(self.buf).strip()
+            self.buf.clear()
+            self.cursor = 0
+            self.hist_idx = len(self.history)
+            self.draft = ""
+            return submitted
+        if key == "BACKSPACE":
+            if self.cursor > 0:
+                self.buf.pop(self.cursor - 1)
+                self.cursor -= 1
+        elif key == "DEL":
+            if self.cursor < len(self.buf):
+                self.buf.pop(self.cursor)
+        elif key == "LEFT":
+            if self.cursor > 0:
+                self.cursor -= 1
+        elif key == "RIGHT":
+            if self.cursor < len(self.buf):
+                self.cursor += 1
+        elif key == "HOME":
+            self.cursor = 0
+        elif key == "END":
+            self.cursor = len(self.buf)
+        elif key == "UP":
+            if self.history and self.hist_idx > 0:
+                if self.hist_idx == len(self.history):
+                    self.draft = "".join(self.buf)
+                self.hist_idx -= 1
+                self.buf = list(self.history[self.hist_idx])
+                self.cursor = len(self.buf)
+        elif key == "DOWN":
+            if self.hist_idx < len(self.history):
+                self.hist_idx += 1
+                next_text = self.draft if self.hist_idx == len(self.history) else self.history[self.hist_idx]
+                self.buf = list(next_text)
+                self.cursor = len(self.buf)
+        elif key == "TAB":
+            matches = match_slash_commands("".join(self.buf))
+            if matches:
+                completed = matches[0][0] + " "
+                self.buf = list(completed)
+                self.cursor = len(self.buf)
+        elif len(key) == 1 and key.isprintable():
+            self.buf.insert(self.cursor, key)
+            self.cursor += 1
+        return None
+
+
+def read_command_line(prompt_text: str, history: list[str], dock_row: int) -> str:
+    """Interactive line editor with arrow-key navigation, history, and live `/` suggestions."""
+    if not sys.stdin.isatty():
+        return input(prompt_text).strip()
+
+    state = _LiveInputState(prompt_text, history)
+    state.redraw()
     read_key = _read_key_windows if os.name == "nt" else _read_key_posix
 
     while True:
         key = read_key()
-        if key == "ENTER":
-            return "".join(buf).strip()
-        if key == "BACKSPACE":
-            if cursor > 0:
-                buf.pop(cursor - 1)
-                cursor -= 1
-        elif key == "DEL":
-            if cursor < len(buf):
-                buf.pop(cursor)
-        elif key == "LEFT":
-            if cursor > 0:
-                cursor -= 1
-        elif key == "RIGHT":
-            if cursor < len(buf):
-                cursor += 1
-        elif key == "HOME":
-            cursor = 0
-        elif key == "END":
-            cursor = len(buf)
-        elif key == "UP":
-            if history and hist_idx > 0:
-                if hist_idx == len(history):
-                    draft = "".join(buf)
-                hist_idx -= 1
-                buf = list(history[hist_idx])
-                cursor = len(buf)
-        elif key == "DOWN":
-            if hist_idx < len(history):
-                hist_idx += 1
-                next_text = draft if hist_idx == len(history) else history[hist_idx]
-                buf = list(next_text)
-                cursor = len(buf)
-        elif key == "TAB":
-            matches = match_slash_commands("".join(buf))
-            if matches:
-                completed = matches[0][0] + " "
-                buf = list(completed)
-                cursor = len(buf)
-        elif len(key) == 1 and key.isprintable():
-            buf.insert(cursor, key)
-            cursor += 1
-
-        _redraw()
+        submitted = state.handle_key(key)
+        if submitted is not None:
+            return submitted
+        state.redraw()
 
 
 def format_stat_lines(
@@ -508,7 +545,7 @@ def print_header(cfg: ProviderConfig, mode: str, allow: list[str], max_steps: in
         f"[allow:{','.join(allow) or '—'}] [max_steps:{limit_label}] [verbose:{'on' if verbose else 'off'}]"
     )
     print(
-        f"{FG_MUTED}Команди: /provider, /mcp, /test, /timeout <сек>, /steps <n|0>, /openai, /auto, /calc, /weather, /stall, /verbose, /web, /help, /quit{RESET}"
+        f"{FG_MUTED}Команди: /provider, /mcp, /test, /timeout <сек>, /steps <n|0>, /stop, /openai, /auto, /calc, /weather, /stall, /verbose, /web, /help, /quit{RESET}"
     )
 
 
@@ -571,71 +608,98 @@ def _format_tool_header(tool_name: str, raw_args: str) -> str:
     return f"{tool_name} {raw_args}"
 
 
-def print_events(res: dict, verbose: bool, elapsed_s: float = 0.0) -> int:
-    events = res.get("events", [])
-    last_tokens = 0
-    pending_header: str | None = None
-    reply = ""
+def print_single_event(
+    ev: dict,
+    state: dict,
+    verbose: bool = False,
+    skip_thinking: bool = False,
+) -> None:
+    """Render one harness event immediately (shared by live stream and post-run summary)."""
+    kind = ev.get("kind", "")
+    if kind == "token_count":
+        title = ev.get("title", "")
+        for tok in title.split():
+            if tok.isdigit():
+                state["last_tokens"] = int(tok)
+        if verbose:
+            print(f"  {FG_AMBER}[system]{RESET} {FG_MUTED}{title} — {ev.get('detail', '')}{RESET}")
+        return
 
-    for ev in events:
-        kind = ev["kind"]
-        if kind == "token_count":
-            # Extract approximate token count if present
-            title = ev.get("title", "")
-            for tok in title.split():
-                if tok.isdigit():
-                    last_tokens = int(tok)
-            if verbose:
-                print(f"  {FG_AMBER}[system]{RESET} {FG_MUTED}{title} — {ev.get('detail', '')}{RESET}")
-            continue
-
-        if kind == "thinking":
+    if kind == "thinking":
+        if not skip_thinking:
             render_thinking(ev.get("detail", ""))
-            continue
+        return
 
-        if kind == "tool_call":
-            pending_header = _format_tool_header(ev["title"], ev.get("detail", ""))
-            continue
+    if kind == "tool_call":
+        state["pending_header"] = _format_tool_header(ev.get("title", ""), ev.get("detail", ""))
+        return
 
-        if kind in ("tool_result", "tool_error"):
-            header = pending_header or ev["title"]
-            pending_header = None
-            detail = ev.get("detail", "")
-            elapsed = (ev.get("data") or {}).get("elapsed_s")
-            render_tool_block(
-                header=header,
-                output_lines=detail.splitlines() if detail else [],
-                ok=(kind == "tool_result"),
-                elapsed_s=elapsed,
-            )
-            continue
+    if kind in ("tool_result", "tool_error"):
+        header = state.get("pending_header") or ev.get("title", "")
+        state["pending_header"] = None
+        detail = ev.get("detail", "")
+        elapsed = (ev.get("data") or {}).get("elapsed_s")
+        render_tool_block(
+            header=header,
+            output_lines=detail.splitlines() if detail else [],
+            ok=(kind == "tool_result"),
+            elapsed_s=elapsed,
+        )
+        return
 
-        if kind == "check":
-            ok = "так" in ev.get("title", "")
-            color = FG_GREEN if ok else FG_AMBER
-            print(f"\n  {color}✓ {ev['title']}{RESET} {FG_MUTED}— {ev.get('detail', '')}{RESET}")
-            continue
+    if kind == "check":
+        ok = "так" in ev.get("title", "")
+        color = FG_GREEN if ok else FG_AMBER
+        print(f"\n  {color}✓ {ev['title']}{RESET} {FG_MUTED}— {ev.get('detail', '')}{RESET}")
+        return
 
-        if kind == "turn_end":
-            reply = ev.get("detail", "")
-            continue
+    if kind == "turn_end":
+        state["reply"] = ev.get("detail", "")
+        return
 
-        if kind in ("stall", "duplicate", "circuit_breaker", "budget", "adapter_error"):
-            render_tool_block(
-                header=f"[{ev['tag']}] {ev['title']}",
-                output_lines=ev.get("detail", "").splitlines(),
-                ok=False,
-            )
-            continue
+    if kind in ("stall", "duplicate", "circuit_breaker", "budget", "cancelled", "adapter_error"):
+        render_tool_block(
+            header=f"[{ev['tag']}] {ev['title']}",
+            output_lines=ev.get("detail", "").splitlines(),
+            ok=False,
+        )
+        return
 
-        if verbose and kind in ("plugin_load", "teardown", "turn_start", "compact", "step_limit_raised"):
-            tag_c = FG_AMBER if ev["tag"] == "system" else FG_CYAN
-            print(f"  {tag_c}[{ev['tag']}]{RESET} {ev['kind']}: {ev['title']} {FG_MUTED}— {ev.get('detail', '')}{RESET}")
-        elif kind == "step_limit_raised":
+    if kind == "step_limit_raised":
+        if verbose:
+            print(f"  {FG_AMBER}[{ev['tag']}]{RESET} {ev['kind']}: {ev['title']} {FG_MUTED}— {ev.get('detail', '')}{RESET}")
+        else:
             delta = (ev.get("data") or {}).get("delta", 6)
             print(f"  {FG_AMBER}↻ ліміт +{delta}{RESET} {FG_MUTED}— {ev.get('title', '')}{RESET}")
+        return
 
-    if reply:
+    if kind in ("subagent_calibration", "subagent_partial_retry") or (
+        kind == "plan_event" and (ev.get("data") or {}).get("plan_event") in ("subagent_file_split", "subagent_step_fallback")
+    ):
+        print(f"  {FG_CYAN}↳ [subagent]{RESET} {ev.get('title', '')} {FG_MUTED}— {ev.get('detail', '')}{RESET}")
+        return
+
+    if verbose and kind in ("plugin_load", "teardown", "turn_start", "compact"):
+        tag_c = FG_AMBER if ev["tag"] == "system" else FG_CYAN
+        print(f"  {tag_c}[{ev['tag']}]{RESET} {ev['kind']}: {ev['title']} {FG_MUTED}— {ev.get('detail', '')}{RESET}")
+
+
+def print_events(res: dict, verbose: bool, elapsed_s: float = 0.0, already_streamed: bool = False) -> int:
+    state: dict = {"last_tokens": 0, "pending_header": None, "reply": ""}
+    if not already_streamed:
+        for ev in res.get("events", []):
+            print_single_event(ev, state, verbose=verbose)
+    else:
+        for ev in res.get("events", []):
+            if ev.get("kind") == "token_count":
+                for tok in ev.get("title", "").split():
+                    if tok.isdigit():
+                        state["last_tokens"] = int(tok)
+            elif ev.get("kind") == "turn_end":
+                state["reply"] = ev.get("detail", "")
+
+    reply = state["reply"]
+    if reply and not already_streamed:
         print()
         for para in reply.splitlines():
             if not para.strip():
@@ -656,7 +720,7 @@ def print_events(res: dict, verbose: bool, elapsed_s: float = 0.0) -> int:
     now_str = datetime.now().strftime("%I:%M %p")
     print(f"\n{FG_MUTED}─ {elapsed_s:.1f}s{cmd_part} · {now_str}{RESET}")
 
-    return last_tokens
+    return int(state["last_tokens"])
 
 
 def configure_provider(cfg: ProviderConfig) -> None:
@@ -705,8 +769,14 @@ def run_tui() -> None:
         workdir = Path.cwd()
         log_path = workdir / ".orb" / "run.jsonl"
         cmd_history: list[str] = []
+        prompt_queue: deque[str] = deque()
+        input_state = _LiveInputState(f"{FG_CYAN}orb>{RESET} ", cmd_history)
+        active_thread: threading.Thread | None = None
+        cancel_event = threading.Event()
+        is_tty = sys.stdin.isatty()
 
-        while True:
+        def _refresh_dock_and_input() -> None:
+            with _TERM_LOCK:
                 draw_bottom_dock(
                     cfg,
                     mode,
@@ -719,161 +789,293 @@ def run_tui() -> None:
                     last_tokens,
                     raised_delta=last_step_delta,
                 )
-                _, rows = _term_size()
-                try:
-                    line = read_command_line(f"{FG_CYAN}orb>{RESET} ", cmd_history, dock_row=rows - 2)
-                except (EOFError, KeyboardInterrupt):
-                    _focus_scroll_region()
-                    print("\nВихід.")
-                    break
+                if is_tty:
+                    input_state.redraw()
 
+        def _start_task(prompt_line: str) -> None:
+            nonlocal mode, allow, max_steps, last_steps, last_step_delta, last_tokens
+            nonlocal last_prompt_tokens, total_prompt_tokens, total_completion_tokens
+            nonlocal last_elapsed_s, session_metrics, active_thread
+
+            run_mode = mode
+            run_allow = list(allow)
+            run_line = prompt_line
+            if run_line == "/calc":
+                run_mode, run_allow, max_steps = "calc-gap", [], configured_max_steps
+                run_line = "Зроби калькулятор у стилі macOS на одній HTML-сторінці."
+            elif run_line == "/weather":
+                run_mode, run_allow, max_steps = "weather-ok", ["wttr.in"], configured_max_steps
+                run_line = "Яка зараз погода в Берліні?"
+            elif run_line == "/stall":
+                run_mode, run_allow, max_steps = "weather-stall", [], configured_max_steps
+                run_line = "Яка зараз погода в Берліні?"
+
+            with _TERM_LOCK:
                 _focus_scroll_region()
-                print()
+                render_user_message(run_line)
+                if is_tty:
+                    input_state.redraw()
 
-                if not line:
-                    continue
-                if not cmd_history or cmd_history[-1] != line:
-                    cmd_history.append(line)
-                if line in ("/quit", "/exit", "/q"):
-                    break
-                if line == "/help":
-                    print_header(cfg, mode, allow, max_steps, verbose)
-                    continue
-                if line == "/verbose":
-                    verbose = not verbose
-                    print(f"verbose = {'on' if verbose else 'off'}")
-                    continue
-                if line == "/stat":
-                    stat_lines = format_stat_lines(log_path, session_metrics, last_elapsed_s=last_elapsed_s)
-                    _render_block(stat_lines, bg=BG_USER, fg=FG_TEXT, bold_first=False)
-                    continue
-                if line == "/provider":
-                    configure_provider(cfg)
-                    if cfg.api_key:
-                        mode = "openai"
-                    continue
-                if line == "/mcp":
-                    from plugins.mcp import load_mcp_configs
-                    servers = load_mcp_configs(workdir)
-                    if not servers:
-                        print(f"{FG_MUTED}MCP-сервери не налаштовані (додайте `mcp_servers` у obert_config.json або mcp.json).{RESET}")
-                    else:
-                        print(f"{BOLD}Налаштовані MCP-сервери:{RESET}")
-                        for s_name, s_spec in servers.items():
-                            print(f"  - {FG_CYAN}{s_name}{RESET}: {s_spec.get('command')} {' '.join(s_spec.get('args') or [])}")
-                    continue
-                if line == "/test":
-                    print(f"{FG_MUTED}Перевіряю {cfg.base_url}/models ...{RESET}")
-                    probe = OpenAICompatibleAdapter.test_connection(cfg, timeout=5)
-                    if probe["ok"]:
-                        models = ", ".join(probe["models"][:8]) or "(список порожній)"
-                        print(f"{FG_GREEN}З'єднання OK.{RESET} Доступні моделі: {models}")
-                    else:
-                        print(f"{FG_RED}З'єднання не вдалося:{RESET} {probe['error']}")
-                    continue
-                if line.startswith("/timeout "):
-                    try:
-                        cfg.timeout = max(5, int(line.split()[1]))
-                        cfg.save(CONFIG_PATH)
-                        print(f"timeout = {cfg.timeout}s (збережено)")
-                    except ValueError:
-                        print("Приклад: /timeout 30")
-                    continue
-                if line == "/steps" or line.startswith("/steps "):
-                    raw = line[6:].strip()
-                    if not raw:
-                        lbl = "∞ (без ліміту)" if configured_max_steps <= 0 else str(configured_max_steps)
-                        print(f"max_steps = {lbl} (приклад: /steps 24 або /steps 0)")
-                        continue
-                    try:
-                        configured_max_steps = parse_steps_arg(raw)
-                        max_steps = configured_max_steps
-                        last_step_delta = 0
-                        lbl = "∞ (без ліміту)" if configured_max_steps <= 0 else str(configured_max_steps)
-                        print(f"max_steps = {lbl}")
-                    except ValueError:
-                        print("Приклад: /steps 24 або /steps 0 (без ліміту)")
-                    continue
-                if line == "/web":
-                    _reset_scroll_region()
-                    serve(open_browser=True)
-                    _setup_scroll_region()
-                    continue
-                if line == "/auto":
-                    mode = "auto"
-                    print(f"{FG_CYAN}Режим: auto (локальний без ключа){RESET}")
-                    continue
-                if line == "/openai":
-                    mode = "openai"
-                    print(f"{FG_CYAN}Режим: OpenAI-сумісний провайдер ({cfg.model}).{RESET}")
-                    continue
-                if line == "/calc":
-                    mode, allow, max_steps = "calc-gap", [], configured_max_steps
-                    line = "Зроби калькулятор у стилі macOS на одній HTML-сторінці."
-                elif line == "/weather":
-                    mode, allow, max_steps = "weather-ok", ["wttr.in"], configured_max_steps
-                    line = "Яка зараз погода в Берліні?"
-                elif line == "/stall":
-                    mode, allow, max_steps = "weather-stall", [], configured_max_steps
-                    line = "Яка зараз погода в Берліні?"
-                elif line.startswith("/allow"):
-                    raw = line[6:].strip()
-                    allow = [] if raw in ("", "-", "none") else [s.strip() for s in raw.split(",") if s.strip()]
-                    print(f"allowlist = {allow or ['—']}")
-                    continue
+            cancel_event.clear()
+            stream_state = {"kind": None, "has_streamed": False}
+            ev_state: dict = {"last_tokens": 0, "pending_header": None, "reply": ""}
 
-                render_user_message(line)
-                runner = (lambda _cmd: "Berlin: +7°C") if mode == "weather-ok" else None
-                ctx = Context(workdir=workdir, allowlist=allow, logger=JsonlLogger(log_path), command_runner=runner, self_update=su_info)
+            def _on_stream(s_kind: str, chunk: str) -> None:
+                with _TERM_LOCK:
+                    _focus_scroll_region()
+                    if stream_state["kind"] != s_kind:
+                        if stream_state["has_streamed"]:
+                            print(RESET)
+                        else:
+                            print()
+                        stream_state["kind"] = s_kind
+                    color = ITALIC + FG_THINK if s_kind == "thinking" else FG_TEXT
+                    print(f"{color}{chunk}{RESET}", end="", flush=True)
+                    stream_state["has_streamed"] = True
+                    if is_tty:
+                        input_state.redraw()
+
+            def _on_event(ev: dict) -> None:
+                with _TERM_LOCK:
+                    _focus_scroll_region()
+                    if stream_state["kind"] is not None:
+                        print(RESET)
+                        stream_state["kind"] = None
+                    print_single_event(ev, ev_state, verbose=verbose, skip_thinking=stream_state["has_streamed"])
+                    if is_tty:
+                        input_state.redraw()
+
+            def _worker() -> None:
+                nonlocal last_steps, max_steps, last_step_delta, last_tokens
+                nonlocal last_prompt_tokens, total_prompt_tokens, total_completion_tokens
+                nonlocal last_elapsed_s, session_metrics
+                runner = (lambda _cmd: "Berlin: +7°C") if run_mode == "weather-ok" else None
+                ctx = Context(
+                    workdir=workdir,
+                    allowlist=run_allow,
+                    logger=JsonlLogger(log_path, on_event=_on_event),
+                    command_runner=runner,
+                    self_update=su_info,
+                    cancelled=cancel_event,
+                )
                 harness = Harness(ctx=ctx)
-
-                if mode == "openai":
-                    adapter = OpenAICompatibleAdapter(cfg)
+                if run_mode == "openai":
+                    adapter = OpenAICompatibleAdapter(cfg, on_stream=_on_stream)
                     validate_path = None
                     validate_profile = "general"
-                elif mode == "calc-gap":
+                elif run_mode == "calc-gap":
                     adapter = CalculatorAdapter("index.html")
                     validate_path = "index.html"
                     validate_profile = "calculator"
-                elif mode in ("weather-ok", "weather-stall"):
+                elif run_mode in ("weather-ok", "weather-stall"):
                     adapter = WeatherAdapter()
                     validate_path = None
                     validate_profile = "general"
                 else:
                     adapter = AutoDemoAdapter()
-                    is_calc = any(w in line.lower() for w in ("калькулятор", "calculator"))
+                    is_calc = any(w in run_line.lower() for w in ("калькулятор", "calculator"))
                     validate_path = "index.html" if is_calc else None
                     validate_profile = "calculator" if is_calc else "general"
 
                 orch = Orchestrator(harness, adapter, max_steps=configured_max_steps)
-                spinner = _HermesSpinner("deliberating...")
                 t_start = time.monotonic()
-                spinner.start()
                 try:
                     res = orch.run(
-                        line,
+                        run_line,
                         plugins_dir=PLUGINS_DIR,
                         validate_path=validate_path,
                         validate_profile=validate_profile,
+                        use_plan=(run_mode == "openai"),
                     )
-                    spinner.stop()
                     elapsed_total = time.monotonic() - t_start
                     last_steps = res.get("steps", 0)
-                    max_steps = int(res.get("max_steps", max_steps) or max_steps)
+                    max_steps = int(res.get("max_steps", configured_max_steps) or configured_max_steps)
                     last_elapsed_s = elapsed_total
-                    last_tokens = print_events(res, verbose=verbose, elapsed_s=elapsed_total)
+                    with _TERM_LOCK:
+                        _focus_scroll_region()
+                        if stream_state["kind"] is not None:
+                            print(RESET)
+                        last_tokens = print_events(
+                            res,
+                            verbose=verbose,
+                            elapsed_s=elapsed_total,
+                            already_streamed=True,
+                        )
                     metrics = res.get("metrics") or {}
                     last_step_delta = int(metrics.get("last_step_delta", 0) or 0)
                     session_metrics = dict(metrics)
                     last_prompt_tokens = int(metrics.get("last_prompt_tokens", 0) or 0)
                     total_prompt_tokens += int(metrics.get("prompt_tokens", 0) or 0)
                     total_completion_tokens += int(metrics.get("completion_tokens", 0) or 0)
-                except KeyboardInterrupt:
-                    spinner.stop()
-                    print(f"\n{FG_AMBER}⏹ Перервано користувачем (Ctrl+C).{RESET}")
                 except Exception as exc:
-                    spinner.stop()
-                    render_tool_block("помилка запуску", [str(exc)], ok=False)
+                    with _TERM_LOCK:
+                        _focus_scroll_region()
+                        render_tool_block("помилка запуску", [str(exc)], ok=False)
+                finally:
+                    _refresh_dock_and_input()
+
+            if is_tty:
+                active_thread = threading.Thread(target=_worker, daemon=True)
+                active_thread.start()
+            else:
+                _worker()
+
+        def _handle_line(line: str) -> bool:
+            """Handle a submitted line; return False to quit."""
+            nonlocal mode, allow, configured_max_steps, max_steps, verbose, last_step_delta
+            if not line:
+                return True
+            if not cmd_history or cmd_history[-1] != line:
+                cmd_history.append(line)
+            if line in ("/quit", "/exit", "/q"):
+                cancel_event.set()
+                return False
+            if line == "/stop":
+                if active_thread is not None and active_thread.is_alive():
+                    cancel_event.set()
+                    with _TERM_LOCK:
+                        _focus_scroll_region()
+                        print(f"\n{FG_AMBER}⏹ Зупиняю поточний хід...{RESET}")
+                else:
+                    print(f"{FG_MUTED}Немає активного виконання.{RESET}")
+                return True
+            if line == "/help":
+                with _TERM_LOCK:
+                    _focus_scroll_region()
+                    print_header(cfg, mode, allow, configured_max_steps, verbose)
+                return True
+            if line == "/verbose":
+                verbose = not verbose
+                with _TERM_LOCK:
+                    _focus_scroll_region()
+                    print(f"verbose = {'on' if verbose else 'off'}")
+                return True
+            if line == "/stat":
+                stat_lines = format_stat_lines(log_path, session_metrics, last_elapsed_s=last_elapsed_s)
+                with _TERM_LOCK:
+                    _focus_scroll_region()
+                    _render_block(stat_lines, bg=BG_USER, fg=FG_TEXT, bold_first=False)
+                return True
+            if line == "/provider":
+                configure_provider(cfg)
+                if cfg.api_key:
+                    mode = "openai"
+                return True
+            if line == "/mcp":
+                from plugins.mcp import load_mcp_configs
+                servers = load_mcp_configs(workdir)
+                with _TERM_LOCK:
+                    _focus_scroll_region()
+                    if not servers:
+                        print(f"{FG_MUTED}MCP-сервери не налаштовані (додайте `mcp_servers` у obert_config.json або mcp.json).{RESET}")
+                    else:
+                        print(f"{BOLD}Налаштовані MCP-сервери:{RESET}")
+                        for s_name, s_spec in servers.items():
+                            print(f"  - {FG_CYAN}{s_name}{RESET}: {s_spec.get('command')} {' '.join(s_spec.get('args') or [])}")
+                return True
+            if line == "/test":
+                print(f"{FG_MUTED}Перевіряю {cfg.base_url}/models ...{RESET}")
+                probe = OpenAICompatibleAdapter.test_connection(cfg, timeout=5)
+                if probe["ok"]:
+                    models = ", ".join(probe["models"][:8]) or "(список порожній)"
+                    print(f"{FG_GREEN}З'єднання OK.{RESET} Доступні моделі: {models}")
+                else:
+                    print(f"{FG_RED}З'єднання не вдалося:{RESET} {probe['error']}")
+                return True
+            if line.startswith("/timeout "):
+                try:
+                    cfg.timeout = max(5, int(line.split()[1]))
+                    cfg.save(CONFIG_PATH)
+                    print(f"timeout = {cfg.timeout}s (збережено)")
+                except ValueError:
+                    print("Приклад: /timeout 30")
+                return True
+            if line == "/steps" or line.startswith("/steps "):
+                raw = line[6:].strip()
+                if not raw:
+                    lbl = "∞ (без ліміту)" if configured_max_steps <= 0 else str(configured_max_steps)
+                    print(f"max_steps = {lbl} (приклад: /steps 24 або /steps 0)")
+                    return True
+                try:
+                    configured_max_steps = parse_steps_arg(raw)
+                    max_steps = configured_max_steps
+                    last_step_delta = 0
+                    lbl = "∞ (без ліміту)" if configured_max_steps <= 0 else str(configured_max_steps)
+                    print(f"max_steps = {lbl}")
+                except ValueError:
+                    print("Приклад: /steps 24 або /steps 0 (без ліміту)")
+                return True
+            if line == "/web":
+                _reset_scroll_region()
+                serve(open_browser=True)
+                _setup_scroll_region()
+                return True
+            if line == "/auto":
+                mode = "auto"
+                print(f"{FG_CYAN}Режим: auto (локальний без ключа){RESET}")
+                return True
+            if line == "/openai":
+                mode = "openai"
+                print(f"{FG_CYAN}Режим: OpenAI-сумісний провайдер ({cfg.model}).{RESET}")
+                return True
+            if line.startswith("/allow"):
+                raw = line[6:].strip()
+                allow = [] if raw in ("", "-", "none") else [s.strip() for s in raw.split(",") if s.strip()]
+                print(f"allowlist = {allow or ['—']}")
+                return True
+
+            if active_thread is not None and active_thread.is_alive():
+                prompt_queue.append(line)
+                with _TERM_LOCK:
+                    _focus_scroll_region()
+                    print(f"{FG_MUTED}[у черзі #{len(prompt_queue)}] {line}{RESET}")
+                return True
+
+            _start_task(line)
+            return True
+
+        _refresh_dock_and_input()
+        while True:
+            if active_thread is not None and not active_thread.is_alive():
+                active_thread = None
+                if prompt_queue:
+                    _start_task(prompt_queue.popleft())
+                else:
+                    _refresh_dock_and_input()
+
+            if not is_tty:
+                try:
+                    line = input(f"{FG_CYAN}orb>{RESET} ").strip()
+                except (EOFError, KeyboardInterrupt):
+                    print("\nВихід.")
+                    break
+                if not _handle_line(line):
+                    break
+                continue
+
+            try:
+                key = _poll_key_nonblocking(0.05)
+            except (EOFError, KeyboardInterrupt):
+                if active_thread is not None and active_thread.is_alive():
+                    cancel_event.set()
+                    with _TERM_LOCK:
+                        _focus_scroll_region()
+                        print(f"\n{FG_AMBER}⏹ Перервано користувачем (Ctrl+C).{RESET}")
+                    continue
+                _focus_scroll_region()
+                print("\nВихід.")
+                break
+
+            if key is None:
+                continue
+            submitted = input_state.handle_key(key)
+            if submitted is not None:
+                if not _handle_line(submitted):
+                    break
+                _refresh_dock_and_input()
+            else:
+                with _TERM_LOCK:
+                    input_state.redraw()
     finally:
         _reset_scroll_region()
 

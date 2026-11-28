@@ -74,9 +74,14 @@ def migrate_log_entry(entry: dict[str, Any]) -> dict[str, Any]:
 class JsonlLogger:
     """Append-only JSONL event logger with schema version, migrator, and system/task tags."""
 
-    def __init__(self, log_path: str | Path | None = None) -> None:
+    def __init__(
+        self,
+        log_path: str | Path | None = None,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
         self.log_path = Path(log_path) if log_path is not None else None
         self.events: list[dict[str, Any]] = []
+        self.on_event = on_event
         if self.log_path is not None:
             self.log_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -105,6 +110,8 @@ class JsonlLogger:
         if self.log_path is not None:
             with self.log_path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        if self.on_event is not None:
+            self.on_event(entry)
         return entry
 
     @staticmethod
@@ -162,6 +169,7 @@ class Context:
     environment: dict[str, Any] = field(default_factory=dict)
     env_block: str = ""
     self_update: dict[str, Any] | None = None
+    cancelled: Any | None = None
 
     def resolve_path(self, rel_or_abs: str) -> Path:
         p = Path(rel_or_abs)
@@ -1204,6 +1212,13 @@ class Orchestrator:
 
         try:
             while status == "running":
+                if ctx.cancelled is not None and (
+                    ctx.cancelled.is_set() if hasattr(ctx.cancelled, "is_set") else bool(ctx.cancelled())
+                ):
+                    status = "cancelled"
+                    report = "Зупинено користувачем."
+                    ctx.logger.log("system", "cancelled", "Зупинено", report)
+                    break
                 active_node: PlanNode | None = None
                 if plan_root is not None:
                     active_node = plan_root.find_active()
