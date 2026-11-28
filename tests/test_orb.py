@@ -1,0 +1,238 @@
+"""Unit and integration tests for ORB v2."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from agent import AgentSession, JsonlLogger, detect_server_intent
+from config import ProviderConfig
+from context import ContextManager
+from llm import LLMClient, LLMResponse, ToolCall, parse_json_response, parse_sse_stream
+from tools import TOOL_SCHEMAS, ToolRuntime
+from tui import _LiveInputState, format_stat_lines, format_step_status, match_slash_commands, parse_steps_arg
+
+
+class FakeClient:
+    """Deterministic scripted LLM client for testing AgentSession."""
+
+    def __init__(self, handler) -> None:
+        self.handler = handler
+        self.calls: list[list[dict]] = []
+
+    def complete(self, messages, tools=TOOL_SCHEMAS):
+        snapshot = json.loads(json.dumps(messages, ensure_ascii=False))
+        self.calls.append(snapshot)
+        return self.handler(len(self.calls), snapshot)
+
+
+class TestToolsAndWorkingSet(unittest.TestCase):
+    def test_four_tools_and_syntax_checks_and_working_set(self) -> None:
+        self.assertEqual([t["function"]["name"] for t in TOOL_SCHEMAS], ["read", "write", "edit", "exec"])
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = ToolRuntime(tmp)
+            bad = rt.write("broken.py", "def f(:\n  pass\n")
+            self.assertTrue(bad["ok"])
+            self.assertIn("syntax_warning", bad)
+            self.assertIn("broken.py", rt.syntax_errors)
+
+            fixed = rt.edit("broken.py", "def f(:", "def f():")
+            self.assertTrue(fixed["ok"])
+            self.assertNotIn("syntax_warning", fixed)
+            self.assertNotIn("broken.py", rt.syntax_errors)
+
+            # Ambiguous or missing edit produces helpful errors
+            self.assertFalse(rt.edit("broken.py", "missing_text", "x")["ok"])
+            rt.write("dup.txt", "line\nline\n")
+            self.assertFalse(rt.edit("dup.txt", "line", "other")["ok"])
+
+            # CodeAct batch python via exec
+            codeact = rt.exec('python -c "import pathlib; print(len(list(pathlib.Path(\'.\').glob(\'*.py\'))))"')
+            self.assertTrue(codeact["ok"])
+            self.assertEqual(codeact["output"].strip(), "1")
+
+            # WorkingSet deduplicates same path and caps at 3 files
+            rt.write("a.txt", "1")
+            rt.write("b.txt", "2")
+            rt.write("c.txt", "3")
+            rt.write("a.txt", "updated")
+            self.assertEqual(rt.working_set.keys(), ["b.txt", "c.txt", "a.txt"])
+            self.assertIn("updated", rt.working_set.render())
+
+
+class TestLLMStreamingAndParsing(unittest.TestCase):
+    def test_sse_stream_parses_thinking_text_parallel_tools_and_cached_usage(self) -> None:
+        streamed: list[tuple[str, str]] = []
+        sse_lines = [
+            'data: {"choices":[{"delta":{"reasoning_content":"step1 "}}]}\n'.encode("utf-8"),
+            'data: {"choices":[{"delta":{"content":"<think>inner</think>Привіт"}}]}\n'.encode("utf-8"),
+            (
+                'data: {"choices":[{"delta":{"content":"!",'
+                '"tool_calls":['
+                '{"index":0,"id":"c1","function":{"name":"read","arguments":"{\\"path\\":\\"a.py\\"}"}},'
+                '{"index":1,"id":"c2","function":{"name":"exec","arguments":"{\\"cmd\\":\\"echo ok\\"}"}}'
+                ']}}],"usage":{"prompt_tokens":120,"prompt_tokens_details":{"cached_tokens":90},"completion_tokens":20,"total_tokens":140}}\n'
+            ).encode("utf-8"),
+            b"data: [DONE]\n",
+        ]
+        raw = parse_sse_stream(sse_lines, on_stream=lambda k, c: streamed.append((k, c)))
+        resp = parse_json_response(raw)
+        self.assertEqual(resp.text, "Привіт!")
+        self.assertIn("step1", resp.thinking)
+        self.assertIn("inner", resp.thinking)
+        self.assertEqual([tc.name for tc in resp.tool_calls], ["read", "exec"])
+        self.assertEqual(resp.usage["cached"], 90)
+        self.assertTrue(any(k == "thinking" and "inner" in c for k, c in streamed))
+        self.assertTrue(any(k == "text" and "Привіт" in c for k, c in streamed))
+
+    def test_non_sse_json_fallback(self) -> None:
+        raw = parse_sse_stream([b'{"choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":5}}'])
+        resp = parse_json_response(raw)
+        self.assertEqual(resp.text, "ok")
+        self.assertEqual(resp.usage["prompt"], 5)
+
+
+class TestContextAndAgentSession(unittest.TestCase):
+    def test_prefix_compact_and_multi_tool_execution(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = ToolRuntime(tmp)
+            ctx = ContextManager("створи a.py і b.py", rt)
+            prefix_tokens = len(json.dumps([ctx.system_msg, {"tools": TOOL_SCHEMAS}], ensure_ascii=False)) // 4
+            self.assertLessEqual(prefix_tokens, 700)
+
+            def handler(step: int, _msgs: list[dict]) -> LLMResponse:
+                if step == 1:
+                    return LLMResponse(
+                        tool_calls=[
+                            ToolCall(id="c1", name="write", arguments={"path": "a.py", "content": "x = 1\n"}),
+                            ToolCall(id="c2", name="write", arguments={"path": "b.py", "content": "y = 2\n"}),
+                        ],
+                        usage={"prompt": 400, "cached": 0, "completion": 30},
+                        assistant_message={"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "write", "arguments": "{}"}}, {"id": "c2", "type": "function", "function": {"name": "write", "arguments": "{}"}}]},
+                    )
+                return LLMResponse(text="Готово.", usage={"prompt": 450, "cached": 350, "completion": 10})
+
+            res = AgentSession(tmp, client=FakeClient(handler), runtime=rt).run("створи a.py і b.py")
+            self.assertEqual(res["status"], "done")
+            self.assertEqual(res["metrics"]["tool_calls"], 2)
+            self.assertTrue((Path(tmp) / "a.py").exists())
+            self.assertTrue((Path(tmp) / "b.py").exists())
+
+    def test_collapse_on_green_and_phase_handoff(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = ToolRuntime(tmp)
+            log_path = Path(tmp) / "run.jsonl"
+            logger = JsonlLogger(log_path)
+
+            def handler(step: int, msgs: list[dict]) -> LLMResponse:
+                if step == 1:
+                    # Syntax error triggers error streak
+                    return LLMResponse(
+                        tool_calls=[ToolCall(id="1", name="write", arguments={"path": "app.py", "content": "def bad(:\n"})],
+                        assistant_message={"role": "assistant", "content": "", "tool_calls": [{"id": "1", "type": "function", "function": {"name": "write", "arguments": "{}"}}]},
+                    )
+                if step == 2:
+                    # Fix clears streak -> Collapse-on-Green
+                    return LLMResponse(
+                        tool_calls=[ToolCall(id="2", name="write", arguments={"path": "app.py", "content": "def ok():\n    return 1\n"})],
+                        assistant_message={"role": "assistant", "content": "", "tool_calls": [{"id": "2", "type": "function", "function": {"name": "write", "arguments": "{}"}}]},
+                    )
+                if step <= 4:
+                    return LLMResponse(
+                        tool_calls=[ToolCall(id=f"r{step}", name="read", arguments={"path": "app.py", "offset": step})],
+                        assistant_message={"role": "assistant", "content": "", "tool_calls": [{"id": f"r{step}", "type": "function", "function": {"name": "read", "arguments": "{}"}}]},
+                    )
+                return LLMResponse(text=f"done in phase (msgs={len(msgs)})")
+
+            sess = AgentSession(tmp, client=FakeClient(handler), runtime=rt, logger=logger, handoff_steps=3)
+            res = sess.run("перевір app.py")
+            self.assertEqual(res["status"], "done")
+            self.assertGreaterEqual(res["metrics"]["collapses"], 1)
+            self.assertGreaterEqual(res["metrics"]["handoffs"], 1)
+            self.assertGreaterEqual(res["metrics"]["phases"], 2)
+
+    def test_server_port_fact_check_blocks_premature_exit_until_bg_running(self) -> None:
+        self.assertTrue(detect_server_intent("створи калькулятор в html та підніми його на 9009 порті"))
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            rt = ToolRuntime(tmp)
+
+            def handler(step: int, msgs: list[dict]) -> LLMResponse:
+                if step == 1:
+                    return LLMResponse(
+                        tool_calls=[ToolCall(id="w1", name="write", arguments={"path": "calculator.html", "content": "<html><body><h1>Calc</h1></body></html>"})],
+                        assistant_message={"role": "assistant", "content": "", "tool_calls": [{"id": "w1", "type": "function", "function": {"name": "write", "arguments": "{}"}}]},
+                    )
+                if step == 2:
+                    # Premature completion before starting background server -> Exit Fact-Check must nudge
+                    return LLMResponse(text="Створив calculator.html.")
+                if step == 3:
+                    self.assertIn("Fact-Check", msgs[-1]["content"])
+                    return LLMResponse(
+                        tool_calls=[ToolCall(id="bg1", name="exec", arguments={"cmd": 'python -c "import time; time.sleep(2.0)"', "background": True})],
+                        assistant_message={"role": "assistant", "content": "", "tool_calls": [{"id": "bg1", "type": "function", "function": {"name": "exec", "arguments": "{}"}}]},
+                    )
+                return LLMResponse(text="Калькулятор створено і запущено.")
+
+            res = AgentSession(tmp, client=FakeClient(handler), runtime=rt).run(
+                "створи калькулятор в html та підніми його на 9009 порті",
+                keep_bg_alive=False,
+            )
+            self.assertEqual(res["status"], "done")
+            self.assertEqual(res["steps"], 4)
+
+    def test_unlimited_steps_zero_cancel_and_spawn_worker(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cancel_ev = threading.Event()
+
+            def handler(step: int, _msgs: list[dict]) -> LLMResponse:
+                if step == 26:
+                    return LLMResponse(text="done after 26 steps")
+                return LLMResponse(
+                    tool_calls=[ToolCall(id=f"c{step}", name="write", arguments={"path": f"f{step}.txt", "content": "ok"})],
+                    assistant_message={"role": "assistant", "content": "", "tool_calls": [{"id": f"c{step}", "type": "function", "function": {"name": "write", "arguments": "{}"}}]},
+                )
+
+            sess = AgentSession(tmp, client=FakeClient(handler), handoff_steps=50)
+            res = sess.run("long task", max_steps=0, cancelled=cancel_ev)
+            self.assertEqual(res["status"], "done")
+            self.assertGreater(res["steps"], 24)
+
+            cancel_ev.set()
+            res_c = sess.run("cancelled", max_steps=10, cancelled=cancel_ev)
+            self.assertEqual(res_c["status"], "cancelled")
+
+            worker_out = AgentSession(tmp, client=FakeClient(lambda _s, _m: LLMResponse(text="worker ok"))).spawn_worker("subtask")
+            self.assertEqual(worker_out["status"], "done")
+            self.assertEqual(worker_out["result"], "worker ok")
+
+
+class TestTUIComponents(unittest.TestCase):
+    def test_input_state_commands_and_stat_lines(self) -> None:
+        self.assertEqual(parse_steps_arg("0"), 0)
+        self.assertEqual(parse_steps_arg("inf"), 0)
+        self.assertEqual(parse_steps_arg("24"), 24)
+        self.assertIn("∞", format_step_status(3, 0))
+        self.assertTrue(any(c == "/stop" for c, _ in match_slash_commands("/st")))
+
+        inp = _LiveInputState("orb> ", [])
+        for ch in "/stop":
+            self.assertIsNone(inp.handle_key(ch))
+        self.assertEqual(inp.handle_key("ENTER"), "/stop")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "stat.jsonl"
+            logger = JsonlLogger(log)
+            logger.log("session_summary", "done", data={"steps": 2, "tool_calls": 1, "handoffs": 0, "collapses": 0, "prompt_tokens": 500, "cached_tokens": 250, "completion_tokens": 50})
+            lines = format_stat_lines(log, {"phases": 1, "alive_processes": [], "modified_files": ["a.py"]}, 0.5)
+            self.assertEqual(len(lines), 5)
+            self.assertIn("50.0%", lines[3])
+
+
+if __name__ == "__main__":
+    unittest.main()
