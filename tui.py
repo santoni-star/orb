@@ -456,6 +456,8 @@ def draw_bottom_dock(
     completion_tokens: int,
     est_tokens: int,
     raised_delta: int = 0,
+    running: bool = False,
+    queue_len: int = 0,
 ) -> None:
     width, rows = _term_size()
     scroll_bottom = max(4, rows - DOCK_HEIGHT)
@@ -466,8 +468,10 @@ def draw_bottom_dock(
         else f"~{est_tokens}t"
     )
     step_str = format_step_status(steps, max_steps, raised_delta=raised_delta)
+    run_badge = "● running · " if running else ""
+    q_badge = f"q:{queue_len} · " if queue_len > 0 else ""
     left = f"~  {tok_str} · {step_str} · mode:{mode} · allow:{','.join(allow) or '—'}"
-    right = f"/ commands · {cfg.model if mode == 'openai' else mode}"
+    right = f"{run_badge}{q_badge}/ commands · {cfg.model if mode == 'openai' else mode}"
     gap = max(2, width - len(left) - len(right))
     rule = "─" * width
     status = f"{left}{' ' * gap}{right}"[:width]
@@ -775,8 +779,13 @@ def run_tui() -> None:
         cancel_event = threading.Event()
         is_tty = sys.stdin.isatty()
 
-        def _refresh_dock_and_input() -> None:
+        def _refresh_dock_and_input(is_running: bool | None = None) -> None:
             with _TERM_LOCK:
+                running_flag = (
+                    is_running
+                    if is_running is not None
+                    else (active_thread is not None and active_thread.is_alive())
+                )
                 draw_bottom_dock(
                     cfg,
                     mode,
@@ -788,6 +797,8 @@ def run_tui() -> None:
                     total_completion_tokens,
                     last_tokens,
                     raised_delta=last_step_delta,
+                    running=running_flag,
+                    queue_len=len(prompt_queue),
                 )
                 if is_tty:
                     input_state.redraw()
@@ -817,20 +828,37 @@ def run_tui() -> None:
                     input_state.redraw()
 
             cancel_event.clear()
-            stream_state = {"kind": None, "has_streamed": False}
+            stream_state: dict = {"kind": None, "has_streamed": False, "col": 1}
             ev_state: dict = {"last_tokens": 0, "pending_header": None, "reply": ""}
 
             def _on_stream(s_kind: str, chunk: str) -> None:
                 with _TERM_LOCK:
-                    _focus_scroll_region()
+                    width, rows = _term_size()
+                    scroll_bottom = max(4, rows - DOCK_HEIGHT)
+                    col = int(stream_state["col"])
+                    print(f"\033[{scroll_bottom};{col}H", end="")
                     if stream_state["kind"] != s_kind:
-                        if stream_state["has_streamed"]:
+                        if stream_state["has_streamed"] or col > 1:
                             print(RESET)
                         else:
                             print()
+                        col = 1
                         stream_state["kind"] = s_kind
                     color = ITALIC + FG_THINK if s_kind == "thinking" else FG_TEXT
-                    print(f"{color}{chunk}{RESET}", end="", flush=True)
+                    for ch in chunk:
+                        if ch == "\n":
+                            print(RESET)
+                            col = 1
+                        elif ch == "\r":
+                            continue
+                        else:
+                            if col >= width:
+                                print(RESET)
+                                col = 1
+                            print(f"{color}{ch}{RESET}", end="")
+                            col += 1
+                    print("", end="", flush=True)
+                    stream_state["col"] = col
                     stream_state["has_streamed"] = True
                     if is_tty:
                         input_state.redraw()
@@ -838,9 +866,10 @@ def run_tui() -> None:
             def _on_event(ev: dict) -> None:
                 with _TERM_LOCK:
                     _focus_scroll_region()
-                    if stream_state["kind"] is not None:
+                    if stream_state["kind"] is not None or int(stream_state["col"]) > 1:
                         print(RESET)
                         stream_state["kind"] = None
+                        stream_state["col"] = 1
                     print_single_event(ev, ev_state, verbose=verbose, skip_thinking=stream_state["has_streamed"])
                     if is_tty:
                         input_state.redraw()
@@ -912,11 +941,12 @@ def run_tui() -> None:
                         _focus_scroll_region()
                         render_tool_block("помилка запуску", [str(exc)], ok=False)
                 finally:
-                    _refresh_dock_and_input()
+                    _refresh_dock_and_input(is_running=False)
 
             if is_tty:
                 active_thread = threading.Thread(target=_worker, daemon=True)
                 active_thread.start()
+                _refresh_dock_and_input(is_running=True)
             else:
                 _worker()
 

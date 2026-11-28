@@ -180,7 +180,7 @@ def cmd_run(task: str, max_steps: int, allow: list[str], verbose: bool) -> None:
         res = orch.run(spec, plugins_dir=PLUGINS_DIR, use_plan=use_live)
         if use_live:
             print()
-        print_events(res, verbose=verbose)
+        print_events(res, verbose=verbose, already_streamed=use_live)
 
 
 def main() -> None:
