@@ -67,6 +67,7 @@ SLASH_COMMANDS: list[tuple[str, str]] = [
     ("/ps", "показати активні фонові процеси"),
     ("/stat", "статистика токенів, кешу, фаз і handoff-ів"),
     ("/verbose", "увімкнути/вимкнути докладні системні події"),
+    ("/new", "почати нову чисту сесію (скинути пам'ять діалогу)"),
     ("/reset", "прибрати запущені фонові процеси сесії"),
     ("/help", "показати довідку"),
     ("/quit", "вийти з ORB"),
@@ -729,6 +730,7 @@ def run_tui(workdir: Path | None = None) -> None:
 
     cmd_history: list[str] = []
     prompt_queue: deque[str] = deque()
+    session_turns: list[str] = []
     input_state = _LiveInputState(f"{FG_CYAN}orb>{RESET} ", cmd_history)
     active_thread: threading.Thread | None = None
     cancel_event = threading.Event()
@@ -838,13 +840,27 @@ def run_tui(workdir: Path | None = None) -> None:
             try:
                 turn_env = startup_env_res
                 startup_env_res = None
+                prior_ctx = ""
+                if session_turns:
+                    recent = "\n".join(session_turns[-4:])
+                    alive_p = runtime.alive_processes()
+                    files_p = ", ".join(runtime.modified_files[-6:])
+                    extra = []
+                    if files_p:
+                        extra.append(f"Торкнуті файли: {files_p}")
+                    if alive_p:
+                        extra.append("Живі процеси: " + ", ".join(f"pid={p['pid']} ({p['cmd']})" for p in alive_p))
+                    prior_ctx = "[Попередній контекст цієї TUI-сесії]\n" + recent + (("\n" + "\n".join(extra)) if extra else "")
                 res = session.run(
                     line,
                     max_steps=configured_max_steps,
                     cancelled=cancel_event,
                     keep_bg_alive=True,
                     env_result=turn_env,
+                    prior_context=prior_ctx,
                 )
+                reply_short = str(res.get("text") or res.get("status") or "").strip().replace("\n", " ")[:180]
+                session_turns.append(f"- User: {line[:160]} -> ORB ({res.get('status')}): {reply_short}")
                 elapsed = time.monotonic() - t0
                 last_steps = int(res.get("steps", 0) or 0)
                 last_elapsed_s = elapsed
@@ -911,9 +927,14 @@ def run_tui(workdir: Path | None = None) -> None:
             for p in alive:
                 print(f"  pid={p['pid']} · {p['cmd']}")
             return True
+        if line == "/new":
+            session_turns.clear()
+            print("Пам'ять попередніх ходів очищено (нова чиста сесія).")
+            return True
         if line == "/reset":
             runtime.cleanup_processes()
-            print("Фонові процеси зупинено.")
+            session_turns.clear()
+            print("Фонові процеси зупинено і пам'ять сесії очищено.")
             return True
         if line == "/stat":
             with _TERM_LOCK:
@@ -976,15 +997,14 @@ def run_tui(workdir: Path | None = None) -> None:
 
             try:
                 key = _poll_key_nonblocking(0.05)
+                if not key:
+                    time.sleep(0.01)
+                    continue
             except (EOFError, KeyboardInterrupt):
                 if active_thread is not None and active_thread.is_alive():
                     cancel_event.set()
                     continue
                 break
-
-            if not key:
-                time.sleep(0.01)
-                continue
             keys = [key]
             # Drain burst keys quickly without redundant per-key redraws
             for _ in range(15):

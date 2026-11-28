@@ -140,6 +140,7 @@ class AgentSession:
         cancelled: Any | None = None,
         keep_bg_alive: bool = True,
         env_result: dict[str, Any] | None = None,
+        prior_context: str = "",
     ) -> dict[str, Any]:
         env_info = env_result if env_result is not None else load_or_probe_environment(self.workdir)
         ctx_mgr = ContextManager(
@@ -148,6 +149,7 @@ class AgentSession:
             handoff_steps=self.handoff_steps,
             handoff_tokens=self.handoff_tokens,
             env_data=env_info.get("env"),
+            prior_context=prior_context,
         )
         t0 = time.monotonic()
         steps = 0
@@ -218,7 +220,7 @@ class AgentSession:
                     )
                     repeat_count = (repeat_count + 1) if sig == last_sig else 1
                     last_sig = sig
-                    if repeat_count >= 3:
+                    if repeat_count >= 4:
                         status = "loop_guard"
                         final_text = f"Виявлено зациклення однакових викликів ({resp.tool_calls[0].name} ×{repeat_count})."
                         self.logger.log("loop_guard", "LOOP_GUARD", final_text)
@@ -232,13 +234,26 @@ class AgentSession:
                         args_preview = json.dumps(tc.arguments, ensure_ascii=False)
                         self.logger.log("tool_call", tc.name, args_preview)
                         t_tool0 = time.monotonic()
-                        out = self.runtime.execute(tc.name, tc.arguments)
+                        if tc.parse_error:
+                            out = {"ok": False, "error": tc.parse_error}
+                        else:
+                            out = self.runtime.execute(tc.name, tc.arguments)
+                        if resp.truncated:
+                            out["response_truncated_hint"] = (
+                                "Відповідь моделі обірвано за лімітом токенів; пиши коротше або дописуй частинами через edit."
+                            )
                         elapsed = round(time.monotonic() - t_tool0, 2)
-                        ok = bool(out.get("ok", True))
+                        ok = bool(out.get("ok", True)) and not out.get("syntax_warning")
                         kind = "tool_result" if ok else "tool_error"
                         detail = str(out.get("output") or out.get("content") or out.get("error") or json.dumps(out, ensure_ascii=False))
                         self.logger.log(kind, tc.name, detail, data={**out, "elapsed_s": elapsed})
                         batch_results.append((tc.id, tc.name, out))
+
+                    if repeat_count == 2 and batch_results:
+                        batch_results[-1][2]["anti_loop_warning"] = (
+                            f"[Anti-Loop] Ти вже 2 рази викликав однаковий `{resp.tool_calls[0].name}`. "
+                            "НЕ повторюй той самий виклик втретє: якщо файл обрізався — допиши частинами через `edit` або `exec`."
+                        )
 
                     prev_collapses = ctx_mgr.collapse_count
                     ctx_mgr.add_tool_results(batch_results)

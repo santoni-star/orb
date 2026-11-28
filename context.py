@@ -39,6 +39,7 @@ class ContextManager:
         handoff_steps: int = DEFAULT_HANDOFF_STEPS,
         handoff_tokens: int = DEFAULT_HANDOFF_TOKENS,
         env_data: dict[str, Any] | None = None,
+        prior_context: str = "",
     ) -> None:
         self.goal = goal
         self.runtime = runtime
@@ -54,9 +55,10 @@ class ContextManager:
         self._attempt_errors: int = 0
 
         self.system_msg = {"role": "system", "content": build_system_prompt(str(runtime.workdir), env_data=env_data)}
+        user_start = f"{prior_context}\n\n[Поточний запит]\n{goal}" if prior_context else goal
         self.messages: list[dict[str, Any]] = [
             self.system_msg,
-            {"role": "user", "content": goal},
+            {"role": "user", "content": user_start},
         ]
 
     def estimate_tokens(self) -> int:

@@ -8,7 +8,10 @@ from html.parser import HTMLParser
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
+import sys
+import tempfile
 import time
 from typing import Any
 
@@ -88,9 +91,17 @@ class _BasicHTMLValidator(HTMLParser):
     def __init__(self) -> None:
         super().__init__()
         self.tags: list[str] = []
+        self.open_counts: dict[str, int] = {}
+        self.close_counts: dict[str, int] = {}
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        self.tags.append(tag.lower())
+        t = tag.lower()
+        self.tags.append(t)
+        self.open_counts[t] = self.open_counts.get(t, 0) + 1
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        self.close_counts[t] = self.close_counts.get(t, 0) + 1
 
 
 def check_syntax(path: str | Path, content: str) -> str | None:
@@ -117,6 +128,13 @@ def check_syntax(path: str | Path, content: str) -> str | None:
             return f"HTML parse error: {exc}"
         if not parser.tags:
             return "HTML contains no valid tags"
+        unclosed = [
+            t for t in ("html", "head", "body", "style", "script")
+            if parser.open_counts.get(t, 0) > parser.close_counts.get(t, 0)
+        ]
+        if unclosed:
+            missing = ", ".join(f"</{t}>" for t in unclosed)
+            return f"HTML looks truncated (missing {missing}; finish or append with edit/exec)"
     return None
 
 
@@ -290,17 +308,71 @@ class ToolRuntime:
             return {"ok": False, "error": "'cmd' must not be empty"}
         if background:
             return self._start_background(cmd)
+        t_val = max(1, int(timeout or 30))
+        tmp_script: Path | None = None
         try:
-            proc = subprocess.run(
+            # Handle python heredoc (`python - << 'EOF'`) cross-platform cleanly
+            heredoc = re.match(
+                r"^\s*(?:python3?|py)\s+(?:-\s+)?<<\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?\r?\n(.*?)\r?\n\1\s*$",
                 cmd,
-                shell=True,
-                cwd=str(self.workdir),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=max(1, int(timeout or 30)),
+                re.DOTALL,
             )
+            py_inline = (
+                re.match(r"^\s*(?:python3?|py)\s+-c\s+(['\"])(.*)\1\s*$", cmd, re.DOTALL)
+                if ("\n" in cmd or (os.name == "nt" and "\\n" in cmd and "'''" in cmd))
+                else None
+            )
+            if heredoc:
+                proc = subprocess.run(
+                    [sys.executable, "-"],
+                    input=heredoc.group(2),
+                    cwd=str(self.workdir),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=t_val,
+                )
+            elif py_inline:
+                q_char, body = py_inline.group(1), py_inline.group(2)
+                if q_char == '"':
+                    body = body.replace('\\"', '"')
+                else:
+                    body = body.replace("\\'", "'")
+                proc = subprocess.run(
+                    [sys.executable, "-c", body],
+                    cwd=str(self.workdir),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=t_val,
+                )
+            elif os.name == "nt" and "\n" in cmd:
+                fd, tmp_name = tempfile.mkstemp(suffix=".cmd", dir=str(self.workdir))
+                tmp_script = Path(tmp_name)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write("@echo off\r\n" + cmd.replace("\r\n", "\n").replace("\n", "\r\n") + "\r\n")
+                proc = subprocess.run(
+                    ["cmd.exe", "/d", "/c", str(tmp_script)],
+                    cwd=str(self.workdir),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=t_val,
+                )
+            else:
+                proc = subprocess.run(
+                    cmd,
+                    shell=True,
+                    cwd=str(self.workdir),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=t_val,
+                )
             combined = proc.stdout or ""
             if proc.stderr:
                 combined = f"{combined}\n[stderr]\n{proc.stderr}" if combined else proc.stderr
@@ -313,6 +385,12 @@ class ToolRuntime:
             return {"ok": False, "returncode": -1, "error": f"Command timed out after {timeout}s"}
         except OSError as exc:
             return {"ok": False, "returncode": -1, "error": str(exc)}
+        finally:
+            if tmp_script is not None:
+                try:
+                    tmp_script.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def _start_background(self, cmd: str) -> dict[str, Any]:
         popen_kwargs: dict[str, Any] = {

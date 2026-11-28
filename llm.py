@@ -19,6 +19,7 @@ class ToolCall:
     name: str
     arguments: dict[str, Any] = field(default_factory=dict)
     raw_arguments: str = "{}"
+    parse_error: str = ""
 
 
 @dataclass
@@ -28,6 +29,7 @@ class LLMResponse:
     tool_calls: list[ToolCall] = field(default_factory=list)
     usage: dict[str, int] = field(default_factory=dict)
     assistant_message: dict[str, Any] = field(default_factory=dict)
+    truncated: bool = False
 
 
 def _split_inline_think(text: str) -> tuple[str, str]:
@@ -70,6 +72,7 @@ def parse_json_response(data: dict[str, Any]) -> LLMResponse:
     for idx, tc in enumerate(msg.get("tool_calls") or []):
         fn = tc.get("function") or {}
         raw_args = fn.get("arguments", "{}")
+        parse_err = ""
         if isinstance(raw_args, dict):
             parsed_args = raw_args
             raw_str = json.dumps(raw_args, ensure_ascii=False)
@@ -78,26 +81,30 @@ def parse_json_response(data: dict[str, Any]) -> LLMResponse:
             try:
                 loaded = json.loads(raw_str)
                 parsed_args = loaded if isinstance(loaded, dict) else {}
-            except json.JSONDecodeError:
+            except json.JSONDecodeError as exc:
                 parsed_args = {}
+                parse_err = f"Invalid/truncated JSON arguments: {exc.msg}"
         calls.append(
             ToolCall(
                 id=str(tc.get("id") or f"call_{idx + 1}"),
                 name=str(fn.get("name") or ""),
                 arguments=parsed_args,
                 raw_arguments=raw_str,
+                parse_error=parse_err,
             )
         )
 
     assistant_msg: dict[str, Any] = {"role": "assistant", "content": msg.get("content") or ""}
     if msg.get("tool_calls"):
         assistant_msg["tool_calls"] = msg["tool_calls"]
+    finish_reason = str(choices[0].get("finish_reason") or "")
     return LLMResponse(
         text=clean_text.strip(),
         thinking=reasoning,
         tool_calls=calls,
         usage=_normalize_usage(data.get("usage")),
         assistant_message=assistant_msg,
+        truncated=(finish_reason == "length"),
     )
 
 
@@ -113,6 +120,7 @@ def parse_sse_stream(
     raw_non_sse: list[str] = []
     in_think_tag = False
     tag_carry = ""
+    finish_reason = ""
 
     for raw_line in lines:
         line = (
@@ -138,6 +146,8 @@ def parse_sse_stream(
         choices = chunk.get("choices") or []
         if not choices:
             continue
+        if choices[0].get("finish_reason"):
+            finish_reason = str(choices[0]["finish_reason"])
         delta = choices[0].get("delta") or {}
 
         r_chunk = delta.get("reasoning_content") or delta.get("reasoning") or ""
@@ -211,7 +221,7 @@ def parse_sse_stream(
         message["reasoning_content"] = "".join(reasoning_parts)
     if tool_calls_acc:
         message["tool_calls"] = [tool_calls_acc[k] for k in sorted(tool_calls_acc)]
-    return {"choices": [{"message": message}], "usage": usage}
+    return {"choices": [{"message": message, "finish_reason": finish_reason}], "usage": usage}
 
 
 class LLMClient:

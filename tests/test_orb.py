@@ -84,6 +84,19 @@ class TestToolsAndWorkingSet(unittest.TestCase):
             self.assertFalse(bin_res["ok"])
             self.assertIn("Binary", bin_res["error"])
 
+            # Truncated HTML detection + multiline python -c & heredoc exec on Windows
+            trunc = rt.write("partial.html", "<!DOCTYPE html><html><style>.a { color: red;")
+            self.assertIn("syntax_warning", trunc)
+            self.assertIn("truncated", trunc["syntax_warning"])
+
+            multi_c = rt.exec('python -c "\nimport os\nprint(\'MULTI_OK\', os.getpid() > 0)\n"')
+            self.assertTrue(multi_c["ok"])
+            self.assertIn("MULTI_OK True", multi_c["output"])
+
+            heredoc_res = rt.exec("python - << 'EOF'\nprint('HEREDOC_OK', 2 + 2)\nEOF")
+            self.assertTrue(heredoc_res["ok"])
+            self.assertIn("HEREDOC_OK 4", heredoc_res["output"])
+
 
 class TestLLMStreamingAndParsing(unittest.TestCase):
     def test_sse_stream_parses_thinking_text_parallel_tools_and_cached_usage(self) -> None:
@@ -508,6 +521,35 @@ class TestEnvironmentStore(unittest.TestCase):
             updated = json.loads(env_path.read_text(encoding="utf-8"))
             self.assertEqual(updated["platform"], "Windows")
             self.assertNotEqual(updated["detected_at"], stale_ts)
+
+    def test_anti_loop_nudge_on_second_repeat_and_prior_context_memory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = ToolRuntime(tmp)
+            seen_msgs: list[list[dict]] = []
+
+            def handler(step: int, msgs: list[dict]) -> LLMResponse:
+                seen_msgs.append(msgs)
+                if step in (1, 2):
+                    # Repeat same truncated write twice -> should nudge on step 2 instead of aborting at 3
+                    return LLMResponse(
+                        tool_calls=[ToolCall(id=f"w{step}", name="write", arguments={"path": "w.html", "content": "<html><style>x"})],
+                        assistant_message={"role": "assistant", "content": "", "tool_calls": [{"id": f"w{step}", "type": "function", "function": {"name": "write", "arguments": "{}"}}]},
+                    )
+                if step == 3:
+                    # Verify anti_loop_warning was delivered cleanly inside tool message (valid role order)
+                    self.assertIn("anti_loop_warning", msgs[-1]["content"])
+                    return LLMResponse(
+                        tool_calls=[ToolCall(id="w3", name="write", arguments={"path": "w.html", "content": "<html><style>x</style><body>ok</body></html>"})],
+                        assistant_message={"role": "assistant", "content": "", "tool_calls": [{"id": "w3", "type": "function", "function": {"name": "write", "arguments": "{}"}}]},
+                    )
+                return LLMResponse(text="completed cleanly")
+
+            res = AgentSession(tmp, client=FakeClient(handler), runtime=rt).run(
+                "create w.html",
+                prior_context="Попередній крок: робили віджет погоди.",
+            )
+            self.assertEqual(res["status"], "done")
+            self.assertIn("віджет погоди", seen_msgs[0][1]["content"])
 
 
 if __name__ == "__main__":

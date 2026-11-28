@@ -192,12 +192,18 @@ def format_env_block(env: dict[str, Any] | None) -> str:
     py_ver = env.get("python_version") or "unknown"
     py_cmd = "python3" if env.get("python3_works") else ("python" if env.get("has_python") else "none")
     nohup_lbl = "yes" if env.get("has_nohup") else "no"
+    tip = (
+        "\n- tip: Windows cmd — не використовуй head/tail/grep чи /dev/null; для перевірок юзай python -c"
+        if str(plat).lower().startswith("win")
+        else ""
+    )
     return (
         "ОТОЧЕННЯ:\n"
         f"- platform: {plat} ({shell})\n"
         f"- cwd: {cwd}\n"
         f"- python: {py_cmd} {py_ver} (python3_works={bool(env.get('python3_works'))})\n"
         f"- nohup: {nohup_lbl}"
+        f"{tip}"
     )
 
 
