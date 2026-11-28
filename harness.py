@@ -1153,10 +1153,17 @@ class Orchestrator:
 
         # Stage 1/2/3: Lazy env_probe + `echo hello` fallback validation
         lower_task = task_text.lower()
+        needs_server_run = bool(
+            re.search(
+                r"(?:порт[іу]?|port\s*\d+|\b\d{4,5}\s*порт|підніми|запусти\s+сервер|start\s+server|http\.server|localhost:\d+)",
+                lower_task,
+            )
+        )
         has_exec_artifact = any(ArtifactType.is_executable(a.target_file) for a in parsed_spec.artifacts) if spec_used else False
         needs_env_probe = bool(
             ctx.allowlist
             or has_exec_artifact
+            or needs_server_run
             or any(kw in lower_task for kw in ("run_command", "bash", "curl", "nohup", "background", "http://", "https://"))
         )
         if needs_env_probe:
@@ -1592,6 +1599,19 @@ class Orchestrator:
                     continue
 
                 if action == "done":
+                    if needs_server_run and not background_started and _is_final_remaining_node(active_node):
+                        err_msg = (
+                            "ValidationPendingError: задача вимагає підняти сервер/процес у фоні — "
+                            "виклич run_command(cmd='...', background=True) перед завершенням."
+                        )
+                        report = err_msg
+                        ctx.logger.log("task", "tool_error", "done", err_msg, data={"error_type": "ValidationPendingError"})
+                        ctx.history.append({"step": steps, "tool": "done", "ok": False, "report": err_msg})
+                        if plan_root is not None and active_node is not None:
+                            node_failures[active_node.id] = node_failures.get(active_node.id, 0) + 1
+                            if node_failures[active_node.id] > max_node_retries:
+                                analyze_and_skip(active_node, err_msg)
+                        continue
                     if plan_root is not None and active_node is not None and active_node.id in pending_bg_pids:
                         bg_pid = pending_bg_pids[active_node.id]
                         done_summary = str(decision.get("summary") or "")
@@ -2102,6 +2122,11 @@ class Orchestrator:
                         continue
                     if step_ok and active_node.validation_rules and not should_check and not exec_checked:
                         # Node defines validation_rules that have not been checked against a file yet.
+                        continue
+                    if step_ok and needs_server_run and not background_started and _is_final_remaining_node(active_node):
+                        srv_hint = "Сервер ще не запущено у фоні: виклич run_command(cmd='...', background=True) для запуску на потрібному порті."
+                        if srv_hint not in ctx.hints:
+                            ctx.hints.append(srv_hint)
                         continue
                     if step_ok:
                         ctx.hints[:] = [h for h in ctx.hints if "WeakValidationRulesError" not in h and "Ліміт відхилень правил" not in h]

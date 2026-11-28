@@ -2637,6 +2637,33 @@ class TestStreamingLiveInputAndSubagentWiring(unittest.TestCase):
             inp2.handle_key(ch)
         self.assertEqual(inp2.handle_key("ENTER"), "/stop")
 
+    def test_server_port_task_does_not_auto_close_before_background_start(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            ctx = Context(workdir=Path(tmp), mcp_servers={}, logger=JsonlLogger(Path(tmp) / "srv.jsonl"))
+            h = Harness(ctx)
+            step = {"n": 0}
+
+            def adapter(p: dict) -> dict:
+                step["n"] += 1
+                if step["n"] == 1:
+                    return {"action": "tool_call", "tool": "write", "args": {"path": "calculator.html", "content": "<html><body><h1>Calc</h1></body></html>"}}
+                if step["n"] == 2:
+                    # Premature done before starting server must be rejected
+                    return {"action": "done", "summary": "created"}
+                if step["n"] == 3:
+                    return {"action": "tool_call", "tool": "run_command", "args": {"cmd": "python -c \"import time; time.sleep(0.05)\"", "background": True}}
+                pid = json.loads(p["report"])["pid"]
+                return {"action": "done", "summary": f"started pid={pid}", "pid": pid}
+
+            res = Orchestrator(h, adapter, max_steps=8).run(
+                "створи калькулятор в html та підніми його на 9009 порті",
+                plugins_dir=PLUGINS_DIR,
+                use_plan=True,
+            )
+            self.assertEqual(res["status"], "done")
+            self.assertGreaterEqual(step["n"], 4)
+            self.assertEqual(res["metrics"].get("background_started"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

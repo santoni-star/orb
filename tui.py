@@ -688,9 +688,16 @@ def print_single_event(
         print(f"  {tag_c}[{ev['tag']}]{RESET} {ev['kind']}: {ev['title']} {FG_MUTED}— {ev.get('detail', '')}{RESET}")
 
 
-def print_events(res: dict, verbose: bool, elapsed_s: float = 0.0, already_streamed: bool = False) -> int:
+def print_events(
+    res: dict,
+    verbose: bool,
+    elapsed_s: float = 0.0,
+    already_streamed: bool = False,
+    events_printed_live: bool | None = None,
+) -> int:
+    live_events = already_streamed if events_printed_live is None else events_printed_live
     state: dict = {"last_tokens": 0, "pending_header": None, "reply": ""}
-    if not already_streamed:
+    if not live_events:
         for ev in res.get("events", []):
             print_single_event(ev, state, verbose=verbose)
     else:
@@ -828,7 +835,7 @@ def run_tui() -> None:
                     input_state.redraw()
 
             cancel_event.clear()
-            stream_state: dict = {"kind": None, "has_streamed": False, "col": 1}
+            stream_state: dict = {"kind": None, "has_streamed": False, "has_streamed_text": False, "col": 1}
             ev_state: dict = {"last_tokens": 0, "pending_header": None, "reply": ""}
 
             def _on_stream(s_kind: str, chunk: str) -> None:
@@ -844,6 +851,8 @@ def run_tui() -> None:
                             print()
                         col = 1
                         stream_state["kind"] = s_kind
+                    if s_kind == "text" and chunk.strip():
+                        stream_state["has_streamed_text"] = True
                     color = ITALIC + FG_THINK if s_kind == "thinking" else FG_TEXT
                     for ch in chunk:
                         if ch == "\n":
@@ -928,7 +937,8 @@ def run_tui() -> None:
                             res,
                             verbose=verbose,
                             elapsed_s=elapsed_total,
-                            already_streamed=True,
+                            already_streamed=bool(stream_state["has_streamed_text"]),
+                            events_printed_live=True,
                         )
                     metrics = res.get("metrics") or {}
                     last_step_delta = int(metrics.get("last_step_delta", 0) or 0)

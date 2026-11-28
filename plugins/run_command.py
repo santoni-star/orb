@@ -29,8 +29,8 @@ class RunCommandPlugin:
             background: bool = False,
         ) -> dict[str, Any]:
             # Direct shell command path (e.g., `echo hello` fallback probe or `background=True` command)
-            if background:
-                if cmd and not path:
+            if cmd and not path:
+                if background:
                     proc_res = self._spawn_background(cmd, ctx)
                     self._bg_procs.append(proc_res.pop("_proc"))
                     return proc_res
