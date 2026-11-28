@@ -294,9 +294,11 @@ def format_stat_lines(
     if not t_src or t_src == "none":
         t_src = "file" if sub_file else ("step" if sub_step else "none")
     skipped = int(metrics.get("nodes_skipped", 0)) or agg.get("nodes_skipped", 0)
+    t_depth = agg.get("tree_depth", 0) if agg.get("sessions") else int(metrics.get("tree_depth", 0))
+    depth_signal = " (сигнал: декомпозиція не спрацювала)" if t_depth == 1 else ""
     line8 = (
         f"8. Делегув.  : subagent_calls={sub_chosen} (file={sub_file}/step={sub_step}), "
-        f"threshold_source={t_src}, skipped={skipped}"
+        f"threshold_source={t_src}, skipped={skipped}, tree_depth={t_depth}{depth_signal}"
     )
     return [line1, line2, line3, line4, line5, line6, line7, line8]
 

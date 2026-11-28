@@ -157,12 +157,23 @@ _RULE_SCHEMA: dict[str, Any] = {
     "required": ["type", "target"],
 }
 
+_SIGNATURE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "description": "Сигнатура вузла-функції: вхідні параметри, очікуваний вихід, побічні ефекти",
+    "properties": {
+        "inputs": {"type": "array", "items": {"type": "string"}},
+        "outputs": {"type": "string"},
+        "side_effects": {"type": "array", "items": {"type": "string"}},
+    },
+}
+
 _PLAN_NODE_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
         "id": {"type": "string"},
         "title": {"type": "string"},
         "description": {"type": "string"},
+        "signature": _SIGNATURE_SCHEMA,
         "validation_rules": {"type": "array", "items": _RULE_SCHEMA},
     },
     "required": ["id", "title"],
@@ -520,8 +531,15 @@ class OpenAICompatibleAdapter:
         if sub_adapter is None:
             sub_adapter = OpenAICompatibleAdapter(self.config)
             self._sub_adapters[sub_key] = sub_adapter
+            tf = ctx.get("target_file") or ""
+            focus_rule = (
+                f"Цільовий файл: `{tf}`. Одразу створи його через `write(path='{tf}', content=...)` і заверши.\n"
+                if tf
+                else ""
+            )
             task_text = (
                 f"Subagent завдання [{node.get('id', '')}]: {node.get('title', '')}\n"
+                f"{focus_rule}"
                 f"{node.get('description', '')}\n"
                 f"Контекст: {json.dumps(ctx.get('parent_context') or [], ensure_ascii=False)}"
             )

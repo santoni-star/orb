@@ -703,11 +703,17 @@ class Orchestrator:
         resume_from: str | Path | None = None,
         review_rules: bool = False,
         max_node_retries: int = 3,
+        min_tree_depth: int | None = None,
     ) -> dict[str, Any]:
         ctx = self.harness.ctx
         status = "running"
         steps = 0
         report = ""
+        provided_plan_root = plan_root is not None
+        used_add_children = False
+        enforce_deep_tree = min_tree_depth if min_tree_depth is not None else 0
+        max_tree_depth = plan_root.tree_depth() if plan_root is not None else 0
+        depth_blocker_msg = "дерево недостатньо глибоке, додай функції всередині модулів"
         reviewed_rule_nodes: set[str] = set()
         weak_rule_rejections: dict[str, int] = {}
         max_weak_rule_rejections = 2
@@ -738,25 +744,47 @@ class Orchestrator:
             } or {"read": "Read file", "write": "Write file", "edit": "Edit file"}
 
             def _sub_runner(sub_ctx: dict[str, Any]) -> dict[str, Any]:
-                sub_id = f"sub_{req_id}_{steps}"
+                sub_id = f"sub_{req_id}_{steps}_{ctx.metrics.get('subagent_calls', 0)}"
                 files_touched: list[str] = []
                 total_tokens = 0
                 sub_steps = 0
                 sub_report = ""
                 last_summary = ""
                 sub_tools = [t for t in ("read", "write", "edit", "check") if t in ctx.services]
-                for s_step in range(4):
+                target_file = str(node_dict.get("target_file") or "")
+                for s_step in range(5):
                     call_ctx = dict(sub_ctx)
                     call_ctx["sub_session_id"] = sub_id
                     call_ctx["step"] = s_step
-                    call_ctx["max_steps"] = 4
+                    call_ctx["max_steps"] = 5
+                    if target_file:
+                        call_ctx["target_file"] = target_file
                     if s_step == 0 and isinstance(sub_ctx.get("tools"), dict) and sub_tools:
                         call_ctx["tools"] = {t: sub_ctx["tools"].get(t, t) for t in sub_tools}
                     elif sub_tools:
                         call_ctx["tools"] = sub_tools
                     if s_step > 0:
                         call_ctx["report"] = sub_report
-                    sub_res = self.model_adapter(call_ctx)
+                    sub_res = None
+                    last_sub_exc: Exception | None = None
+                    for attempt in range(self.adapter_retries + 1):
+                        try:
+                            sub_res = self.model_adapter(call_ctx)
+                            break
+                        except Exception as exc:
+                            last_sub_exc = exc
+                            if attempt < self.adapter_retries:
+                                ctx.metrics.inc("adapter_retries")
+                                time.sleep(min(2.0, 0.5 * (attempt + 1)))
+                    if sub_res is None:
+                        return {
+                            "status": "partial",
+                            "result": f"Timeout/AdapterError для {target_file or req_id}: {last_sub_exc}",
+                            "files_touched": files_touched,
+                            "next_steps": [f"Створи {target_file or req_id} через write"],
+                            "tokens_used": total_tokens or 1,
+                            "steps_used": max(1, sub_steps),
+                        }
                     if "status" in sub_res and "result" in sub_res and "files_touched" in sub_res:
                         return sub_res
                     sub_steps += 1
@@ -786,11 +814,13 @@ class Orchestrator:
                         continue
                     last_summary = str(sub_res.get("summary") or sub_res.get("result") or sub_report or "Subagent completed")
                     break
+                target_missing = bool(target_file and target_file not in files_touched and not ctx.resolve_path(target_file).exists())
+                sub_status = "partial" if (total_tokens > max_tok or target_missing) else "done"
                 return {
-                    "status": "partial" if total_tokens > max_tok else "done",
+                    "status": sub_status,
                     "result": last_summary or sub_report or "Subagent completed",
                     "files_touched": files_touched,
-                    "next_steps": [],
+                    "next_steps": [f"Створи {target_file} через write"] if target_missing else [],
                     "tokens_used": total_tokens,
                     "steps_used": max(1, sub_steps),
                 }
@@ -843,6 +873,15 @@ class Orchestrator:
                 else:
                     leaves.append(cur_n)
             return all(lf is node or lf.status in ("done", "skipped") for lf in leaves)
+
+        def _needs_deeper_tree() -> bool:
+            if plan_root is None or not plan_root.children:
+                return False
+            req_depth = max(
+                enforce_deep_tree,
+                2 if (used_add_children or (use_plan and provided_plan_root)) else 1,
+            )
+            return plan_root.tree_depth() < req_depth
 
         def analyze_and_skip(node: PlanNode, failure_text: str) -> None:
             """After max_node_retries: ask the model why the node failed, log node_analysis, skip the node."""
@@ -927,7 +966,12 @@ class Orchestrator:
                     # - 2+ independent files in node text -> file threshold split (1 file per subagent)
                     # - 1 file -> stay in parent (never trigger step threshold fallback)
                     # - 0 files -> fallback to step threshold (5 steps) when node_steps reaches threshold
-                    if ctx.run_subagent is not None and not active_node.children and active_node.id not in auto_subagent_nodes:
+                    if (
+                        ctx.run_subagent is not None
+                        and not active_node.children
+                        and active_node.id not in auto_subagent_nodes
+                        and not _needs_deeper_tree()
+                    ):
                         node_text = f"{active_node.title}\n{active_node.description}"
                         detected_files = extract_node_files(node_text)
                         if len(detected_files) >= 2:
@@ -944,7 +988,10 @@ class Orchestrator:
                                 file_node = {
                                     "id": f"{active_node.id}_f{f_idx}",
                                     "title": f"{fname}",
-                                    "description": f"Файл: {fname}. {active_node.description or active_node.title}",
+                                    "description": (
+                                        f"Створи ТІЛЬКИ файл `{fname}` одним викликом `write` (без `read` інших файлів, "
+                                        f"щоб вкластися в 5000 токенів). Контекст: {active_node.description or active_node.title}"
+                                    ),
                                     "target_file": fname,
                                 }
                                 sub_out = _run_subagent_with_loop(
@@ -1016,6 +1063,7 @@ class Orchestrator:
                     and active_node is not None
                     and active_node.id not in reviewed_rule_nodes
                     and force_rewrite_node != active_node.id
+                    and not _needs_deeper_tree()
                     and not (use_plan and steps == 0 and active_node.id == "root" and not active_node.children)
                 ):
                     rules_to_review = list(active_node.validation_rules)
@@ -1083,6 +1131,12 @@ class Orchestrator:
                     else:
                         reviewed_rule_nodes.add(active_node.id)
 
+                if _needs_deeper_tree():
+                    if depth_blocker_msg not in ctx.hints:
+                        ctx.hints.append(depth_blocker_msg)
+                    if depth_blocker_msg not in report:
+                        report = f"TreeDepthError: {depth_blocker_msg}"
+
                 payload = self._build_context(
                     task, report, steps, plan_root=plan_root, active_node=active_node, pending_fixes=pending_fixes
                 )
@@ -1101,8 +1155,8 @@ class Orchestrator:
                     ctx.metrics.inc("compactions")
                     ctx.logger.log("system", "compact", "Компактація контексту", compacted)
                     payload = self._build_context(
-                    task, report, steps, plan_root=plan_root, active_node=active_node, pending_fixes=pending_fixes
-                )
+                        task, report, steps, plan_root=plan_root, active_node=active_node, pending_fixes=pending_fixes
+                    )
 
                 decision: dict[str, Any] | None = None
                 adapter_exc: Exception | None = None
@@ -1144,10 +1198,25 @@ class Orchestrator:
                     ctx.logger.log("task", "thinking", "Роздуми", str(decision["thinking"]))
                 action = decision.get("action")
 
+                if _needs_deeper_tree() and action not in ("add_children", "rewrite"):
+                    err_msg = f"TreeDepthError: {depth_blocker_msg}"
+                    ctx.metrics.inc("tool_errors")
+                    report = err_msg
+                    ctx.logger.log(
+                        "task",
+                        "tool_error",
+                        str(decision.get("tool") or action or "step"),
+                        err_msg,
+                        data={"error_type": "TreeDepthError", "tree_depth": plan_root.tree_depth() if plan_root else 0},
+                    )
+                    ctx.history.append({"step": steps, "tool": str(action or "step"), "ok": False, "report": err_msg})
+                    continue
+
                 if action == "plan" and plan_root is not None:
                     children_dicts = decision.get("children") or []
                     for ch_d in children_dicts:
                         plan_root.add_child(PlanNode.from_dict(ch_d))
+                    max_tree_depth = max(max_tree_depth, plan_root.tree_depth())
                     if force_rewrite_node == plan_root.id and children_dicts:
                         force_rewrite_node = None
                     self._log_plan_event(
@@ -1157,12 +1226,26 @@ class Orchestrator:
                     continue
 
                 if action == "add_children" and plan_root is not None and active_node is not None:
+                    used_add_children = True
+                    target_parent = (
+                        plan_root.find(str(decision["parent_id"]))
+                        if decision.get("parent_id")
+                        else active_node
+                    ) or active_node
                     children_dicts = decision.get("children") or []
                     for ch_d in children_dicts:
-                        active_node.add_child(PlanNode.from_dict(ch_d))
+                        target_parent.add_child(PlanNode.from_dict(ch_d))
+                    max_tree_depth = max(max_tree_depth, plan_root.tree_depth())
+                    if not _needs_deeper_tree():
+                        ctx.hints[:] = [h for h in ctx.hints if depth_blocker_msg not in h]
+                        report = f"Декомпозицію виконано (глибина {plan_root.tree_depth()})."
+                    else:
+                        if depth_blocker_msg not in ctx.hints:
+                            ctx.hints.append(depth_blocker_msg)
+                        report = f"TreeDepthError: {depth_blocker_msg}"
                     self._log_plan_event(
-                        ctx, "add_children", f"Декомпозиція {active_node.id}",
-                        parent_id=active_node.id, children=children_dicts,
+                        ctx, "add_children", f"Декомпозиція {target_parent.id}",
+                        parent_id=target_parent.id, children=children_dicts, tree_depth=plan_root.tree_depth(),
                     )
                     continue
 
@@ -1591,6 +1674,8 @@ class Orchestrator:
         finally:
             self.harness.teardown()
             elapsed_run = round(time.monotonic() - run_t0, 3)
+            final_depth = max(max_tree_depth, plan_root.tree_depth() if plan_root is not None else 0)
+            ctx.metrics.counters["tree_depth"] = final_depth
             snap = ctx.metrics.snapshot()
             parent_toks = int(snap.get("prompt_tokens", 0)) + int(snap.get("completion_tokens", 0))
             sub_toks = int(snap.get("subagent_tokens", 0))
@@ -1609,6 +1694,7 @@ class Orchestrator:
                 "threshold_source": ctx.last_threshold_source or (
                     "file" if snap.get("subagent_calls_file", 0) else ("step" if snap.get("subagent_calls_step", 0) else "none")
                 ),
+                "tree_depth": final_depth,
                 "nodes_skipped": int(snap.get("nodes_skipped", 0)),
                 "stalls": int(snap.get("stalls", 0)),
                 "breaker": int(snap.get("circuit_open", 0)),
@@ -1660,6 +1746,7 @@ def aggregate_session_summaries(log_path_or_events: str | Path | list[dict[str, 
         "subagent_calls_file": 0,
         "subagent_calls_step": 0,
         "threshold_source": "none",
+        "tree_depth": 0,
         "nodes_skipped": 0,
         "stalls": 0,
         "breaker": 0,
@@ -1674,6 +1761,7 @@ def aggregate_session_summaries(log_path_or_events: str | Path | list[dict[str, 
         "elapsed_s": 0.0,
     }
     avg_steps_list: list[float] = []
+    tree_depths: list[float] = []
     for ev in events:
         if ev.get("kind") != "session_summary":
             continue
@@ -1690,6 +1778,8 @@ def aggregate_session_summaries(log_path_or_events: str | Path | list[dict[str, 
         tsrc = str(data.get("threshold_source") or "")
         if tsrc in ("file", "step"):
             agg["threshold_source"] = tsrc
+        if "tree_depth" in data:
+            tree_depths.append(float(data.get("tree_depth", 0) or 0))
         agg["nodes_skipped"] += int(data.get("nodes_skipped", 0) or 0)
         agg["stalls"] += int(data.get("stalls", 0) or 0)
         agg["breaker"] += int(data.get("breaker", 0) or 0)
@@ -1706,4 +1796,7 @@ def aggregate_session_summaries(log_path_or_events: str | Path | list[dict[str, 
         agg["elapsed_s"] = round(agg["elapsed_s"] + float(data.get("elapsed_s", 0.0) or 0.0), 3)
     if avg_steps_list:
         agg["average_resolution_steps"] = round(sum(avg_steps_list) / len(avg_steps_list), 2)
+    if tree_depths:
+        avg_d = round(sum(tree_depths) / len(tree_depths), 2)
+        agg["tree_depth"] = int(avg_d) if avg_d.is_integer() else avg_d
     return agg

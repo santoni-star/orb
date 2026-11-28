@@ -1796,5 +1796,116 @@ class TestFileThresholdSubagents(unittest.TestCase):
             self.assertIn("threshold_source=step", lines_step[7])
 
 
+class TestTreeDepthAndFunctionSignatures(unittest.TestCase):
+    def test_shallow_tree_blocks_execution_until_second_add_children(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = Context(workdir=Path(tmp), mcp_servers={})
+            h = Harness(ctx)
+            step = {"n": 0}
+            reports: list[str] = []
+
+            def adapter(p: dict) -> dict:
+                step["n"] += 1
+                reports.append(p.get("report", ""))
+                if step["n"] == 1:
+                    return {
+                        "action": "add_children",
+                        "children": [{"id": "mod_auth", "title": "Модуль авторизації", "description": "Auth"}],
+                    }
+                if step["n"] == 2:
+                    # Tree depth is only 1 -> execution tool_call MUST be blocked!
+                    return {"action": "tool_call", "tool": "write", "args": {"path": "auth.py", "content": "x = 1"}}
+                self.assertIn("дерево недостатньо глибоке", p.get("report", ""))
+                return {"action": "done", "summary": "stop"}
+
+            res = Orchestrator(h, adapter, max_steps=3).run("app", plugins_dir=PLUGINS_DIR, use_plan=True)
+            self.assertEqual(res["status"], "budget")
+            self.assertFalse((Path(tmp) / "auth.py").exists())
+            self.assertTrue(any("дерево недостатньо глибоке, додай функції всередині модулів" in r for r in reports))
+
+    def test_passes_after_second_add_children_and_exposes_signature(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "deep.jsonl"
+            ctx = Context(workdir=Path(tmp), mcp_servers={}, logger=JsonlLogger(log))
+            h = Harness(ctx)
+            step = {"n": 0}
+            seen_signature: dict = {}
+
+            def adapter(p: dict) -> dict:
+                step["n"] += 1
+                if step["n"] == 1:
+                    return {
+                        "action": "add_children",
+                        "children": [{"id": "mod_router", "title": "Router module", "description": "Routing"}],
+                    }
+                if step["n"] == 2:
+                    return {
+                        "action": "add_children",
+                        "children": [
+                            {
+                                "id": "fn_navigate",
+                                "title": "navigate(viewName)",
+                                "description": "Switch view",
+                                "signature": {
+                                    "inputs": ["viewName: str"],
+                                    "outputs": "void",
+                                    "side_effects": ["updates DOM #app"],
+                                },
+                            }
+                        ],
+                    }
+                cur = p["plan"]["current"]
+                self.assertEqual(cur["id"], "fn_navigate")
+                seen_signature.update(cur.get("signature") or {})
+                return {"action": "tool_call", "tool": "write", "args": {"path": "router.js", "content": "function navigate(v){}"}}
+
+            res = Orchestrator(h, adapter, max_steps=5).run("router", plugins_dir=PLUGINS_DIR, use_plan=True)
+            self.assertEqual(res["status"], "done")
+            self.assertEqual(seen_signature["inputs"], ["viewName: str"])
+            self.assertEqual(seen_signature["outputs"], "void")
+            self.assertEqual(seen_signature["side_effects"], ["updates DOM #app"])
+
+    def test_tree_depth_metric_in_session_summary_and_stat(self) -> None:
+        from harness import aggregate_session_summaries
+        from plan_tree import PlanNode
+        from tui import format_stat_lines
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Depth 1 run -> signal that decomposition did not deepen
+            log1 = Path(tmp) / "d1.jsonl"
+            r1 = PlanNode(id="root", title="Root", status="in_progress", children=[PlanNode(id="m1", title="Mod1")])
+            ctx1 = Context(workdir=Path(tmp), mcp_servers={}, logger=JsonlLogger(log1))
+            h1 = Harness(ctx1)
+            Orchestrator(h1, lambda _p: {"action": "tool_call", "tool": "write", "args": {"path": "a.py", "content": "pass"}}, max_steps=3).run(
+                "d1", plugins_dir=PLUGINS_DIR, plan_root=r1
+            )
+            agg1 = aggregate_session_summaries(log1)
+            self.assertEqual(agg1["tree_depth"], 1)
+            stat1 = format_stat_lines(log1, ctx1.metrics.snapshot(), last_elapsed_s=0.1)
+            self.assertIn("tree_depth=1", stat1[7])
+            self.assertIn("декомпозиція не спрацювала", stat1[7])
+
+            # Depth 2 run -> tree_depth == 2 without failure signal
+            log2 = Path(tmp) / "d2.jsonl"
+            r2 = PlanNode(
+                id="root",
+                title="Root",
+                status="in_progress",
+                children=[
+                    PlanNode(id="m1", title="Mod1", children=[PlanNode(id="f1", title="fn1")]),
+                ],
+            )
+            ctx2 = Context(workdir=Path(tmp), mcp_servers={}, logger=JsonlLogger(log2))
+            h2 = Harness(ctx2)
+            Orchestrator(h2, lambda _p: {"action": "tool_call", "tool": "write", "args": {"path": "b.py", "content": "pass"}}, max_steps=3).run(
+                "d2", plugins_dir=PLUGINS_DIR, plan_root=r2
+            )
+            agg2 = aggregate_session_summaries(log2)
+            self.assertEqual(agg2["tree_depth"], 2)
+            stat2 = format_stat_lines(log2, ctx2.metrics.snapshot(), last_elapsed_s=0.1)
+            self.assertIn("tree_depth=2", stat2[7])
+            self.assertNotIn("декомпозиція не спрацювала", stat2[7])
+
+
 if __name__ == "__main__":
     unittest.main()

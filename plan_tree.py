@@ -35,6 +35,18 @@ class ValidationRule:
         )
 
 
+def _normalize_signature(sig: Any) -> dict[str, Any] | None:
+    if sig is None:
+        return None
+    if isinstance(sig, dict):
+        return {
+            "inputs": sig.get("inputs", []),
+            "outputs": sig.get("outputs", ""),
+            "side_effects": sig.get("side_effects", []),
+        }
+    return {"inputs": [], "outputs": str(sig), "side_effects": []}
+
+
 @dataclass
 class PlanNode:
     """Tree node representing a task or subtask in ORB's execution plan."""
@@ -45,11 +57,19 @@ class PlanNode:
     status: str = "pending"
     children: list["PlanNode"] = field(default_factory=list)
     validation_rules: list[dict[str, Any]] = field(default_factory=list)
+    signature: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if self.status not in VALID_STATUSES:
             raise ValueError(f"Invalid PlanNode status: {self.status!r}. Expected one of {VALID_STATUSES}.")
         self.validation_rules = [ValidationRule.from_dict(r).to_dict() for r in self.validation_rules]
+        self.signature = _normalize_signature(self.signature)
+
+    def tree_depth(self) -> int:
+        """Return edge depth below this node (0 = leaf, 1 = modules under root, 2 = functions inside modules)."""
+        if not self.children:
+            return 0
+        return 1 + max(c.tree_depth() for c in self.children)
 
     def set_status(self, new_status: str) -> None:
         if new_status not in VALID_STATUSES:
@@ -110,16 +130,21 @@ class PlanNode:
             }
 
         chain = self.path_to(target.id) or [target]
-        path_view = [
-            {
+        path_view = []
+        for idx, n in enumerate(chain):
+            entry_node: dict[str, Any] = {
                 "id": n.id,
                 "title": n.title,
                 "description": n.description,
                 "status": n.status,
                 **({"validation_rules": list(n.validation_rules)} if n.validation_rules else {}),
             }
-            for n in chain
-        ]
+            if n.signature is not None:
+                entry_node["signature"] = dict(n.signature)
+            elif idx >= 2:
+                # Function-level node (depth >= 2): always expose a signature interface block
+                entry_node["signature"] = {"inputs": [], "outputs": "", "side_effects": []}
+            path_view.append(entry_node)
 
         siblings: list[dict[str, str]] = []
         if len(chain) >= 2:
@@ -150,7 +175,7 @@ class PlanNode:
         return collapsed
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "id": self.id,
             "title": self.title,
             "description": self.description,
@@ -158,6 +183,9 @@ class PlanNode:
             "validation_rules": list(self.validation_rules),
             "children": [c.to_dict() for c in self.children],
         }
+        if self.signature is not None:
+            data["signature"] = dict(self.signature)
+        return data
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "PlanNode":
@@ -169,6 +197,7 @@ class PlanNode:
             status=str(data.get("status", "pending")),
             children=children,
             validation_rules=list(data.get("validation_rules") or []),
+            signature=data.get("signature"),
         )
 
 
@@ -217,6 +246,8 @@ class PlanMigrator:
                         node.children = [PlanNode.from_dict(c) for c in data["children"]]
                     if "validation_rules" in data:
                         node.validation_rules = [ValidationRule.from_dict(r).to_dict() for r in data["validation_rules"]]
+                    if "signature" in data:
+                        node.signature = _normalize_signature(data["signature"])
                     node.set_status(str(data.get("to", "pending")))
             elif pe == "compact_branch" and root is not None:
                 node = root.find(str(data["node_id"]))
