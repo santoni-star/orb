@@ -18,6 +18,7 @@ from typing import Any
 
 from agent import AgentSession, JsonlLogger, aggregate_summaries
 from config import DEFAULT_CONFIG_PATH, ProviderConfig
+from env_store import format_env_update_line, load_or_probe_environment
 from llm import LLMClient
 from tools import ToolRuntime
 
@@ -549,12 +550,16 @@ def format_stat_lines(log_path: Path, last_metrics: dict[str, Any], last_elapsed
     cached_t = agg["cached_tokens"]
     cache_pct = round((cached_t / prompt_t) * 100, 1) if prompt_t else 0.0
     bg_cnt = len(last_metrics.get("alive_processes") or [])
+    e_file = bool(last_metrics["env_from_file"]) if "env_from_file" in last_metrics else bool(agg.get("env_from_file"))
+    e_probe = bool(last_metrics["env_probed"]) if "env_probed" in last_metrics else bool(agg.get("env_probed"))
+    e_age = float(last_metrics["env_age_days"]) if "env_age_days" in last_metrics else float(agg.get("env_age_days", 0.0))
     return [
         f"1. Сесій      : {agg['sessions']} | останній час={last_elapsed_s:.2f}s",
         f"2. Кроки      : total={agg['steps']} | tool_calls={agg['tool_calls']}",
         f"3. Фази       : current={last_metrics.get('phases', 1)} | handoffs={agg['handoffs']} | collapses={agg['collapses']}",
         f"4. Токени     : prompt={prompt_t} (cached={cached_t}, {cache_pct}%) | completion={agg['completion_tokens']}",
         f"5. Фонові PID : активних={bg_cnt} | змінених файлів={len(last_metrics.get('modified_files') or [])}",
+        f"6. Оточення   : env_from_file={e_file}, env_probed={e_probe}, env_age_days={e_age}",
     ]
 
 
@@ -717,6 +722,10 @@ def run_tui(workdir: Path | None = None) -> None:
 
     su_info = _orb_self_update(Path(__file__).resolve().parent)
     print(f"  {FG_CYAN}{format_self_update_line(su_info)}{RESET}")
+    startup_env_res: dict[str, Any] | None = load_or_probe_environment(wd)
+    env_update_line = format_env_update_line(startup_env_res)
+    if env_update_line:
+        print(f"  {FG_MUTED}{env_update_line}{RESET}")
 
     cmd_history: list[str] = []
     prompt_queue: deque[str] = deque()
@@ -821,13 +830,21 @@ def run_tui(workdir: Path | None = None) -> None:
 
         def _worker() -> None:
             nonlocal last_steps, last_prompt_tokens, total_prompt_tokens, total_completion_tokens
-            nonlocal last_elapsed_s, last_metrics
+            nonlocal last_elapsed_s, last_metrics, startup_env_res
             logger = JsonlLogger(log_path, on_event=_on_event)
             client = LLMClient(cfg, on_stream=_on_stream)
             session = AgentSession(workdir=wd, config=cfg, client=client, runtime=runtime, logger=logger)
             t0 = time.monotonic()
             try:
-                res = session.run(line, max_steps=configured_max_steps, cancelled=cancel_event, keep_bg_alive=True)
+                turn_env = startup_env_res
+                startup_env_res = None
+                res = session.run(
+                    line,
+                    max_steps=configured_max_steps,
+                    cancelled=cancel_event,
+                    keep_bg_alive=True,
+                    env_result=turn_env,
+                )
                 elapsed = time.monotonic() - t0
                 last_steps = int(res.get("steps", 0) or 0)
                 last_elapsed_s = elapsed

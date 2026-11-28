@@ -6,6 +6,7 @@ import json
 import platform
 from typing import Any
 
+from env_store import format_env_block
 from tools import ToolRuntime
 
 
@@ -13,10 +14,10 @@ DEFAULT_HANDOFF_STEPS = 8
 DEFAULT_HANDOFF_TOKENS = 14000
 
 
-def build_system_prompt(workdir: str) -> str:
-    """Compact static system prompt (~220 tokens) kept immutable within each phase."""
+def build_system_prompt(workdir: str, env_data: dict[str, Any] | None = None) -> str:
+    """Compact static system prompt kept immutable within each phase."""
     os_name = platform.system()
-    return (
+    base = (
         f"ORB agent ({os_name}, cwd={workdir}). Tools: read, write, edit, exec.\n"
         "Principles:\n"
         "- For multi-file inspection or batch checks, use CodeAct: run one concise Python/shell script via `exec`.\n"
@@ -24,6 +25,8 @@ def build_system_prompt(workdir: str) -> str:
         "- Start long-running servers via `exec(cmd=..., background=True)` and verify they respond.\n"
         "- Reply directly when the task is complete and verified."
     )
+    env_block = format_env_block(env_data)
+    return f"{base}\n\n{env_block}" if env_block else base
 
 
 class ContextManager:
@@ -35,6 +38,7 @@ class ContextManager:
         runtime: ToolRuntime,
         handoff_steps: int = DEFAULT_HANDOFF_STEPS,
         handoff_tokens: int = DEFAULT_HANDOFF_TOKENS,
+        env_data: dict[str, Any] | None = None,
     ) -> None:
         self.goal = goal
         self.runtime = runtime
@@ -49,7 +53,7 @@ class ContextManager:
         self._attempt_start_idx: int | None = None
         self._attempt_errors: int = 0
 
-        self.system_msg = {"role": "system", "content": build_system_prompt(str(runtime.workdir))}
+        self.system_msg = {"role": "system", "content": build_system_prompt(str(runtime.workdir), env_data=env_data)}
         self.messages: list[dict[str, Any]] = [
             self.system_msg,
             {"role": "user", "content": goal},

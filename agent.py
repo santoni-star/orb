@@ -11,6 +11,7 @@ from typing import Any, Callable
 
 from config import ProviderConfig
 from context import ContextManager, DEFAULT_HANDOFF_STEPS, DEFAULT_HANDOFF_TOKENS
+from env_store import load_or_probe_environment
 from llm import LLMClient, LLMResponse
 from tools import TOOL_SCHEMAS, ToolRuntime
 
@@ -91,6 +92,9 @@ def aggregate_summaries(events: list[dict[str, Any]]) -> dict[str, Any]:
         "prompt_tokens": 0,
         "cached_tokens": 0,
         "completion_tokens": 0,
+        "env_from_file": False,
+        "env_probed": False,
+        "env_age_days": 0.0,
     }
     for ev in events:
         if ev.get("kind") != "session_summary":
@@ -99,6 +103,12 @@ def aggregate_summaries(events: list[dict[str, Any]]) -> dict[str, Any]:
         agg["sessions"] += 1
         for k in ("steps", "tool_calls", "handoffs", "collapses", "prompt_tokens", "cached_tokens", "completion_tokens"):
             agg[k] += int(d.get(k, 0) or 0)
+        if "env_from_file" in d:
+            agg["env_from_file"] = bool(d.get("env_from_file"))
+        if "env_probed" in d:
+            agg["env_probed"] = bool(d.get("env_probed"))
+        if "env_age_days" in d:
+            agg["env_age_days"] = float(d.get("env_age_days") or 0.0)
     return agg
 
 
@@ -129,12 +139,15 @@ class AgentSession:
         max_steps: int = 24,
         cancelled: Any | None = None,
         keep_bg_alive: bool = True,
+        env_result: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        env_info = env_result if env_result is not None else load_or_probe_environment(self.workdir)
         ctx_mgr = ContextManager(
             goal=task,
             runtime=self.runtime,
             handoff_steps=self.handoff_steps,
             handoff_tokens=self.handoff_tokens,
+            env_data=env_info.get("env"),
         )
         t0 = time.monotonic()
         steps = 0
@@ -288,6 +301,9 @@ class AgentSession:
             "last_prompt_tokens": last_prompt_tokens or ctx_mgr.estimate_tokens(),
             "modified_files": list(self.runtime.modified_files),
             "alive_processes": self.runtime.alive_processes(),
+            "env_from_file": bool(env_info.get("env_from_file", False)),
+            "env_probed": bool(env_info.get("env_probed", False)),
+            "env_age_days": float(env_info.get("env_age_days", 0.0)),
             "elapsed_s": elapsed_s,
         }
         self.logger.log(

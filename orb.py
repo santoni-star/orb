@@ -10,6 +10,7 @@ from typing import Any
 
 from agent import AgentSession, JsonlLogger
 from config import DEFAULT_CONFIG_PATH, ProviderConfig
+from env_store import format_env_update_line, load_or_probe_environment
 from llm import LLMClient
 from tools import ToolRuntime
 from tui import configure_provider, format_self_update_line, print_events, run_tui
@@ -154,6 +155,10 @@ def cmd_run(task: str, max_steps: int, verbose: bool) -> None:
     print(format_self_update_line(upd))
     cfg = ProviderConfig.load(DEFAULT_CONFIG_PATH)
     wd = Path.cwd().resolve()
+    env_res = load_or_probe_environment(wd)
+    env_line = format_env_update_line(env_res)
+    if env_line:
+        print(env_line)
     runtime = ToolRuntime(wd)
     logger = JsonlLogger(wd / ".orb" / "run.jsonl")
     stream_state = {"text": False}
@@ -165,7 +170,7 @@ def cmd_run(task: str, max_steps: int, verbose: bool) -> None:
 
     client = LLMClient(cfg, on_stream=_on_stream)
     session = AgentSession(workdir=wd, config=cfg, client=client, runtime=runtime, logger=logger)
-    res = session.run(task, max_steps=max_steps, keep_bg_alive=True)
+    res = session.run(task, max_steps=max_steps, keep_bg_alive=True, env_result=env_res)
     if stream_state["text"]:
         print()
     print_events(res, verbose=verbose, elapsed_s=res["metrics"]["elapsed_s"], already_streamed=stream_state["text"])

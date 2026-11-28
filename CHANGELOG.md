@@ -1,5 +1,15 @@
 # Changelog
 
+## v2.1.0 — 2026-11-28
+
+### Нове
+- **Постійний кеш оточення `.orb/environment.json`** ([env_store.py](env_store.py), [context.py](context.py), [agent.py](agent.py)):
+  - Мінімальний probe (`uname`, `echo OS`, `pwd`, `which nohup`, `which python`, `which python3`, тест `python`/`python3 -c "print(1)"`) із збереженням timestamp `detected_at` і TTL 7 днів.
+  - Повторні запуски читають `.orb/environment.json` без зайвих викликів probe.
+  - Короткий 5–6 рядковий блок `ОТОЧЕННЯ` вбудовується в системний промпт до першого кроку.
+  - У TUI/CLI виводиться статус `оточення оновлено: <platform>, python <version>` лише при зміні.
+  - Метрики `env_from_file`, `env_probed`, `env_age_days` у `session_summary` та `/stat`.
+
 ## v2.0.1 — 2026-11-28
 
 ### Виправлення та доопрацювання

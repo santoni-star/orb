@@ -264,10 +264,28 @@ class TestTUIComponents(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "stat.jsonl"
             logger = JsonlLogger(log)
-            logger.log("session_summary", "done", data={"steps": 2, "tool_calls": 1, "handoffs": 0, "collapses": 0, "prompt_tokens": 500, "cached_tokens": 250, "completion_tokens": 50})
+            logger.log(
+                "session_summary",
+                "done",
+                data={
+                    "steps": 2,
+                    "tool_calls": 1,
+                    "handoffs": 0,
+                    "collapses": 0,
+                    "prompt_tokens": 500,
+                    "cached_tokens": 250,
+                    "completion_tokens": 50,
+                    "env_from_file": True,
+                    "env_probed": False,
+                    "env_age_days": 1.25,
+                },
+            )
             lines = format_stat_lines(log, {"phases": 1, "alive_processes": [], "modified_files": ["a.py"]}, 0.5)
-            self.assertEqual(len(lines), 5)
+            self.assertEqual(len(lines), 6)
             self.assertIn("50.0%", lines[3])
+            self.assertIn("env_from_file=True", lines[5])
+            self.assertIn("env_probed=False", lines[5])
+            self.assertIn("env_age_days=1.25", lines[5])
 
     def test_live_input_horizontal_scroll_word_edit_and_collapse_roles(self) -> None:
         inp = _LiveInputState("orb> ", [])
@@ -362,6 +380,134 @@ class TestSelfUpdateV2(unittest.TestCase):
             self.assertTrue(upd3["skipped"])
             self.assertIn("оновлення пропущено, локальні зміни", upd3["message"])
             self.assertEqual((local / "shared.txt").read_text(encoding="utf-8"), "dirty\n")
+
+
+class TestEnvironmentStore(unittest.TestCase):
+    def test_first_run_creates_environment_json_and_embeds_prompt_and_stat(self) -> None:
+        from env_store import REQUIRED_ENV_FIELDS, format_env_block, format_env_update_line, load_or_probe_environment
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / ".orb" / "run.jsonl"
+            seen_system: list[str] = []
+
+            def handler(_step: int, msgs: list[dict]) -> LLMResponse:
+                seen_system.append(msgs[0]["content"])
+                return LLMResponse(text="ok")
+
+            res = AgentSession(tmp, client=FakeClient(handler), logger=JsonlLogger(log)).run("привіт")
+            self.assertEqual(res["status"], "done")
+
+            env_file = Path(tmp) / ".orb" / "environment.json"
+            self.assertTrue(env_file.exists())
+            saved = json.loads(env_file.read_text(encoding="utf-8"))
+            for field_name in REQUIRED_ENV_FIELDS:
+                self.assertIn(field_name, saved)
+
+            self.assertIn("ОТОЧЕННЯ:", seen_system[0])
+            self.assertLessEqual(len(format_env_block(saved).splitlines()), 6)
+            self.assertFalse(res["metrics"]["env_from_file"])
+            self.assertTrue(res["metrics"]["env_probed"])
+            self.assertEqual(res["metrics"]["env_age_days"], 0.0)
+
+            summary_evs = [e for e in JsonlLogger.read_events(log) if e.get("kind") == "session_summary"]
+            self.assertEqual(len(summary_evs), 1)
+            self.assertTrue(summary_evs[0]["data"]["env_probed"])
+            self.assertFalse(summary_evs[0]["data"]["env_from_file"])
+            lines = format_stat_lines(log, res["metrics"], 0.1)
+            self.assertIn("env_probed=True", lines[5])
+
+            # Explicit check of TUI status line formatting
+            fresh_res = {
+                "changed": True,
+                "env": {"platform": "Windows", "python_version": "3.12.10", "has_python": True},
+            }
+            self.assertEqual(format_env_update_line(fresh_res), "оточення оновлено: Windows, python 3.12")
+            self.assertEqual(format_env_update_line({"changed": False}), "")
+
+    def test_second_run_reads_environment_json_without_probe(self) -> None:
+        from env_store import format_env_update_line, load_or_probe_environment
+
+        with tempfile.TemporaryDirectory() as tmp:
+            probe_calls = {"n": 0}
+
+            def fake_probe(wd: Path) -> dict:
+                probe_calls["n"] += 1
+                return {
+                    "platform": "Windows",
+                    "shell": "powershell",
+                    "cwd": str(wd),
+                    "has_nohup": False,
+                    "has_python": True,
+                    "python_version": "3.12.10",
+                    "python3_works": False,
+                }
+
+            first = load_or_probe_environment(tmp, probe_fn=fake_probe)
+            self.assertEqual(probe_calls["n"], 1)
+            self.assertTrue(first["env_probed"])
+            self.assertTrue(first["changed"])
+
+            second = load_or_probe_environment(tmp, probe_fn=fake_probe)
+            self.assertEqual(probe_calls["n"], 1)
+            self.assertTrue(second["env_from_file"])
+            self.assertFalse(second["env_probed"])
+            self.assertFalse(second["changed"])
+            self.assertEqual(format_env_update_line(second), "")
+
+            # Also verify AgentSession uses cached environment.json without re-probing
+            seen_system: list[str] = []
+            res = AgentSession(
+                tmp,
+                client=FakeClient(lambda _s, m: (seen_system.append(m[0]["content"]) or LLMResponse(text="ok"))),
+            ).run("hi")
+            self.assertIn("ОТОЧЕННЯ:", seen_system[0])
+            self.assertTrue(res["metrics"]["env_from_file"])
+            self.assertFalse(res["metrics"]["env_probed"])
+
+    def test_stale_environment_json_older_than_7_days_triggers_new_probe(self) -> None:
+        from datetime import datetime, timedelta, timezone
+        from env_store import load_or_probe_environment
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env_path = Path(tmp) / ".orb" / "environment.json"
+            env_path.parent.mkdir(parents=True, exist_ok=True)
+            stale_ts = (datetime.now(timezone.utc) - timedelta(days=8)).isoformat()
+            env_path.write_text(
+                json.dumps({
+                    "platform": "Linux",
+                    "shell": "bash",
+                    "cwd": tmp,
+                    "has_nohup": True,
+                    "has_python": True,
+                    "python_version": "3.11.0",
+                    "python3_works": True,
+                    "detected_at": stale_ts,
+                }),
+                encoding="utf-8",
+            )
+
+            probe_calls = {"n": 0}
+
+            def fresh_probe(wd: Path) -> dict:
+                probe_calls["n"] += 1
+                return {
+                    "platform": "Windows",
+                    "shell": "powershell",
+                    "cwd": str(wd),
+                    "has_nohup": False,
+                    "has_python": True,
+                    "python_version": "3.12.10",
+                    "python3_works": False,
+                }
+
+            res = load_or_probe_environment(tmp, probe_fn=fresh_probe)
+            self.assertEqual(probe_calls["n"], 1)
+            self.assertTrue(res["env_probed"])
+            self.assertFalse(res["env_from_file"])
+            self.assertTrue(res["changed"])
+            updated = json.loads(env_path.read_text(encoding="utf-8"))
+            self.assertEqual(updated["platform"], "Windows")
+            self.assertNotEqual(updated["detected_at"], stale_ts)
 
 
 if __name__ == "__main__":
