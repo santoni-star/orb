@@ -206,6 +206,9 @@ class ToolRuntime:
             entries = sorted(p.name + ("/" if p.is_dir() else "") for p in target.iterdir())
             return {"ok": True, "path": rel, "type": "dir", "entries": entries[:200]}
         try:
+            raw_head = target.read_bytes()[:4096]
+            if b"\x00" in raw_head:
+                return {"ok": False, "error": f"Binary file cannot be read as text: {rel}"}
             text = target.read_text(encoding="utf-8", errors="replace")
         except OSError as exc:
             return {"ok": False, "error": f"Cannot read {path}: {exc}"}
@@ -253,6 +256,14 @@ class ToolRuntime:
         except OSError as exc:
             return {"ok": False, "error": f"Cannot read {path}: {exc}"}
         matches = text.count(find)
+        actual_find = find
+        actual_replace = replace
+        if matches == 0 and "\r\n" in text and "\r" not in find:
+            crlf_find = find.replace("\n", "\r\n")
+            matches = text.count(crlf_find)
+            if matches == 1:
+                actual_find = crlf_find
+                actual_replace = replace.replace("\n", "\r\n") if "\r" not in replace else replace
         if matches == 0:
             return {
                 "ok": False,
@@ -263,7 +274,7 @@ class ToolRuntime:
                 "ok": False,
                 "error": f"Target substring matched {matches} times in {rel}; provide more surrounding lines.",
             }
-        updated = text.replace(find, replace, 1)
+        updated = text.replace(actual_find, actual_replace, 1)
         try:
             target.write_text(updated, encoding="utf-8")
         except OSError as exc:

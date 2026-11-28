@@ -15,8 +15,16 @@ from agent import AgentSession, JsonlLogger, detect_server_intent
 from config import ProviderConfig
 from context import ContextManager
 from llm import LLMClient, LLMResponse, ToolCall, parse_json_response, parse_sse_stream
+from orb import self_update
 from tools import TOOL_SCHEMAS, ToolRuntime
-from tui import _LiveInputState, format_stat_lines, format_step_status, match_slash_commands, parse_steps_arg
+from tui import (
+    _LiveInputState,
+    format_self_update_line,
+    format_stat_lines,
+    format_step_status,
+    match_slash_commands,
+    parse_steps_arg,
+)
 
 
 class FakeClient:
@@ -65,6 +73,17 @@ class TestToolsAndWorkingSet(unittest.TestCase):
             self.assertEqual(rt.working_set.keys(), ["b.txt", "c.txt", "a.txt"])
             self.assertIn("updated", rt.working_set.render())
 
+            # CRLF edit compatibility and binary read rejection
+            (Path(tmp) / "win.txt").write_bytes(b"line1\r\nline2\r\nline3\r\n")
+            crlf_res = rt.edit("win.txt", "line1\nline2", "line1\nLINE_TWO")
+            self.assertTrue(crlf_res["ok"])
+            self.assertIn(b"line1\r\nLINE_TWO\r\n", (Path(tmp) / "win.txt").read_bytes())
+
+            (Path(tmp) / "bin.dat").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00")
+            bin_res = rt.read("bin.dat")
+            self.assertFalse(bin_res["ok"])
+            self.assertIn("Binary", bin_res["error"])
+
 
 class TestLLMStreamingAndParsing(unittest.TestCase):
     def test_sse_stream_parses_thinking_text_parallel_tools_and_cached_usage(self) -> None:
@@ -96,6 +115,23 @@ class TestLLMStreamingAndParsing(unittest.TestCase):
         resp = parse_json_response(raw)
         self.assertEqual(resp.text, "ok")
         self.assertEqual(resp.usage["prompt"], 5)
+
+    def test_sse_split_think_tags_across_chunks(self) -> None:
+        streamed: list[tuple[str, str]] = []
+        lines = [
+            b'data: {"choices":[{"delta":{"content":"Hello <thi"}}]}\n',
+            b'data: {"choices":[{"delta":{"content":"nk>secret</th"}}]}\n',
+            b'data: {"choices":[{"delta":{"content":"ink> world"}}]}\n',
+            b"data: [DONE]\n",
+        ]
+        raw = parse_sse_stream(lines, on_stream=lambda k, c: streamed.append((k, c)))
+        resp = parse_json_response(raw)
+        self.assertEqual(resp.thinking, "secret")
+        self.assertEqual(resp.text, "Hello  world")
+        think_text = "".join(c for k, c in streamed if k == "thinking")
+        body_text = "".join(c for k, c in streamed if k == "text")
+        self.assertEqual(think_text, "secret")
+        self.assertEqual(body_text, "Hello  world")
 
 
 class TestContextAndAgentSession(unittest.TestCase):
@@ -221,7 +257,7 @@ class TestTUIComponents(unittest.TestCase):
         self.assertTrue(any(c == "/stop" for c, _ in match_slash_commands("/st")))
 
         inp = _LiveInputState("orb> ", [])
-        for ch in "/stop":
+        for ch in "\ufeff/stop":
             self.assertIsNone(inp.handle_key(ch))
         self.assertEqual(inp.handle_key("ENTER"), "/stop")
 
@@ -232,6 +268,100 @@ class TestTUIComponents(unittest.TestCase):
             lines = format_stat_lines(log, {"phases": 1, "alive_processes": [], "modified_files": ["a.py"]}, 0.5)
             self.assertEqual(len(lines), 5)
             self.assertIn("50.0%", lines[3])
+
+    def test_live_input_horizontal_scroll_word_edit_and_collapse_roles(self) -> None:
+        inp = _LiveInputState("orb> ", [])
+        long_text = "word1 word2 " + ("x" * 120) + " tail"
+        for ch in long_text:
+            inp.handle_key(ch)
+        inp.cursor_pos()
+        self.assertGreater(inp.view_start, 0)
+        inp.handle_key("HOME")
+        inp.cursor_pos()
+        self.assertEqual(inp.cursor, 0)
+        self.assertEqual(inp.view_start, 0)
+        inp.handle_key("END")
+        inp.cursor_pos()
+        self.assertEqual(inp.cursor, len(long_text))
+        inp.handle_key("CTRL_BACKSPACE")
+        self.assertFalse("".join(inp.buf).endswith("tail"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = ToolRuntime(tmp)
+            ctx = ContextManager("fix role order", rt)
+            ctx.add_assistant({"role": "assistant", "content": "", "tool_calls": [{"id": "1", "type": "function", "function": {"name": "write", "arguments": "{}"}}]})
+            ctx.add_tool_results([("1", "write", {"ok": False, "error": "err"})])
+            ctx.add_assistant({"role": "assistant", "content": "", "tool_calls": [{"id": "2", "type": "function", "function": {"name": "write", "arguments": "{}"}}]})
+            ctx.add_tool_results([("2", "write", {"ok": True, "path": "a.py"})])
+            self.assertEqual([m["role"] for m in ctx.messages], ["system", "user", "assistant", "user"])
+
+
+class TestSelfUpdateV2(unittest.TestCase):
+    @staticmethod
+    def _git(args: list[str], cwd: Path) -> str:
+        import subprocess
+
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=True,
+        )
+        return proc.stdout.strip()
+
+    def _setup_repos(self, root: Path) -> tuple[Path, Path]:
+        bare = root / "remote.git"
+        seed = root / "seed"
+        local = root / "local"
+        bare.mkdir()
+        self._git(["init", "--bare", "-b", "main"], bare)
+        self._git(["clone", str(bare), str(seed)], root)
+        self._git(["config", "user.email", "t@example.com"], seed)
+        self._git(["config", "user.name", "T"], seed)
+        (seed / "shared.txt").write_text("base\n", encoding="utf-8")
+        (seed / "local.txt").write_text("init\n", encoding="utf-8")
+        self._git(["add", "."], seed)
+        self._git(["commit", "-m", "init"], seed)
+        self._git(["push", "-u", "origin", "main"], seed)
+
+        self._git(["clone", "-b", "main", str(bare), str(local)], root)
+        self._git(["config", "user.email", "t@example.com"], local)
+        self._git(["config", "user.name", "T"], local)
+        return seed, local
+
+    def test_self_update_pull_up_to_date_stash_and_conflict(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            seed, local = self._setup_repos(Path(tmp))
+            old_sha = self._git(["rev-parse", "--short=7", "HEAD"], local)
+            (seed / "local.txt").write_text("remote1\n", encoding="utf-8")
+            self._git(["add", "local.txt"], seed)
+            self._git(["commit", "-m", "u1"], seed)
+            self._git(["push", "origin", "main"], seed)
+            (local / "shared.txt").write_text("dirty\n", encoding="utf-8")
+
+            upd = self_update(local, remote="origin", branch="main")
+            self.assertTrue(upd["success"])
+            self.assertIn("ORB оновлено з", format_self_update_line(upd))
+            self.assertNotEqual(upd["new_sha"], old_sha)
+            self.assertEqual((local / "shared.txt").read_text(encoding="utf-8"), "dirty\n")
+            self.assertEqual((local / "local.txt").read_text(encoding="utf-8"), "remote1\n")
+
+            upd2 = self_update(local, remote="origin", branch="main")
+            self.assertTrue(upd2["up_to_date"])
+            self.assertIn("версія актуальна", format_self_update_line(upd2))
+
+            # Conflict skips cleanly without crashing
+            (seed / "shared.txt").write_text("upstream_conflict\n", encoding="utf-8")
+            self._git(["add", "shared.txt"], seed)
+            self._git(["commit", "-m", "conflict"], seed)
+            self._git(["push", "origin", "main"], seed)
+            upd3 = self_update(local, remote="origin", branch="main")
+            self.assertTrue(upd3["skipped"])
+            self.assertIn("оновлення пропущено, локальні зміни", upd3["message"])
+            self.assertEqual((local / "shared.txt").read_text(encoding="utf-8"), "dirty\n")
 
 
 if __name__ == "__main__":

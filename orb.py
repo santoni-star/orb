@@ -4,13 +4,138 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+import subprocess
 import sys
+from typing import Any
 
 from agent import AgentSession, JsonlLogger
 from config import DEFAULT_CONFIG_PATH, ProviderConfig
 from llm import LLMClient
 from tools import ToolRuntime
-from tui import configure_provider, print_events, run_tui
+from tui import configure_provider, format_self_update_line, print_events, run_tui
+
+
+def _git(args: list[str], cwd: Path, timeout: int = 15) -> tuple[int, str, str]:
+    try:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+        return proc.returncode, (proc.stdout or "").strip(), (proc.stderr or "").strip()
+    except Exception as exc:
+        return -1, "", f"{type(exc).__name__}: {exc}"
+
+
+def self_update(
+    repo_dir: str | Path | None = None,
+    remote: str = "origin",
+    branch: str = "main",
+) -> dict[str, Any]:
+    """Check origin/<branch> SHA vs HEAD and fast-forward pull (stash/pop on dirty edits, clean rollback on conflict)."""
+    root = Path(repo_dir) if repo_dir is not None else Path(__file__).resolve().parent
+    if not (root / ".git").exists():
+        return {
+            "attempted": False,
+            "success": False,
+            "skipped": True,
+            "up_to_date": False,
+            "old_sha": "",
+            "new_sha": "",
+            "version_sha": "",
+            "status": "skipped",
+            "message": "оновлення пропущено, локальні зміни",
+        }
+
+    rc_head, old_full, _ = _git(["rev-parse", "HEAD"], root)
+    old_short = old_full[:7] if rc_head == 0 and old_full else ""
+
+    rc_fetch, _, err_fetch = _git(["fetch", remote], root)
+    if rc_fetch != 0:
+        return {
+            "attempted": True,
+            "success": False,
+            "skipped": True,
+            "up_to_date": False,
+            "old_sha": old_short,
+            "new_sha": old_short,
+            "version_sha": old_short,
+            "status": "skipped",
+            "message": f"оновлення пропущено, не вдалося з'єднатися з {remote}: {err_fetch[:80]}",
+        }
+
+    rc_rem, rem_full, _ = _git(["rev-parse", f"{remote}/{branch}"], root)
+    if rc_rem == 0 and old_full and rem_full == old_full:
+        return {
+            "attempted": True,
+            "success": True,
+            "skipped": False,
+            "up_to_date": True,
+            "old_sha": old_short,
+            "new_sha": old_short,
+            "version_sha": old_short,
+            "status": "up_to_date",
+            "message": f"версія актуальна ({old_short})",
+        }
+
+    rc_st, st_out, _ = _git(["status", "--porcelain"], root)
+    stashed = False
+    if rc_st == 0 and st_out.strip():
+        rc_stash, _, _ = _git(["stash", "push", "-m", "orb-self-update"], root)
+        stashed = rc_stash == 0
+
+    rc_pull, _, err_pull = _git(["pull", "--ff-only", remote, branch], root)
+    if rc_pull != 0:
+        if stashed:
+            _git(["stash", "pop"], root)
+        return {
+            "attempted": True,
+            "success": False,
+            "skipped": True,
+            "up_to_date": False,
+            "old_sha": old_short,
+            "new_sha": old_short,
+            "version_sha": old_short,
+            "status": "skipped",
+            "message": "оновлення пропущено, локальні зміни",
+            "detail": err_pull[:120],
+        }
+
+    if stashed:
+        rc_pop, _, err_pop = _git(["stash", "pop"], root)
+        if rc_pop != 0:
+            _git(["reset", "--hard", old_full], root)
+            _git(["stash", "pop"], root)
+            return {
+                "attempted": True,
+                "success": False,
+                "skipped": True,
+                "up_to_date": False,
+                "old_sha": old_short,
+                "new_sha": old_short,
+                "version_sha": old_short,
+                "status": "skipped",
+                "message": "оновлення пропущено, локальні зміни",
+                "detail": err_pop[:120],
+            }
+
+    _, new_full, _ = _git(["rev-parse", "HEAD"], root)
+    new_short = new_full[:7] if new_full else old_short
+    return {
+        "attempted": True,
+        "success": True,
+        "skipped": False,
+        "up_to_date": False,
+        "old_sha": old_short,
+        "new_sha": new_short,
+        "version_sha": new_short,
+        "status": "updated",
+        "message": f"оновлено до {new_short} (ORB оновлено з {old_short} на {new_short})",
+    }
 
 
 def cmd_status() -> None:
@@ -25,6 +150,8 @@ def cmd_status() -> None:
 
 
 def cmd_run(task: str, max_steps: int, verbose: bool) -> None:
+    upd = self_update(Path(__file__).resolve().parent)
+    print(format_self_update_line(upd))
     cfg = ProviderConfig.load(DEFAULT_CONFIG_PATH)
     wd = Path.cwd().resolve()
     runtime = ToolRuntime(wd)

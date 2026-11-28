@@ -61,7 +61,10 @@ class ContextManager:
     def add_assistant(self, assistant_msg: dict[str, Any]) -> None:
         if self._attempt_start_idx is None:
             self._attempt_start_idx = len(self.messages)
-        self.messages.append(assistant_msg)
+        msg = dict(assistant_msg)
+        if not msg.get("tool_calls") and not str(msg.get("content") or "").strip():
+            msg["content"] = "(відповідь)"
+        self.messages.append(msg)
         self.steps_in_phase += 1
 
     def add_tool_results(self, results: list[tuple[str, str, dict[str, Any]]]) -> None:
@@ -99,17 +102,18 @@ class ContextManager:
                 milestone = ", ".join(summary_bits)
                 if milestone not in self.milestones:
                     self.milestones.append(milestone)
-            # Collapse-on-Green: only collapse when a previous error streak just recovered
+            # Collapse-on-Green: preserve strict role alternation (assistant -> user) without user-after-user or tool-after-user
             if self._attempt_errors > 0 and self._attempt_start_idx is not None and self._attempt_start_idx >= 2:
                 preserved_prefix = self.messages[: self._attempt_start_idx]
-                tail_note = {
-                    "role": "user",
-                    "content": (
-                        f"[Collapse-on-Green] Помилки виправлено ({'; '.join(summary_bits) or 'ok'}). "
-                        "Продовжуй задачу."
-                    ),
-                }
-                self.messages = [*preserved_prefix, tail_note]
+                summary_text = "; ".join(summary_bits) or "помилки виправлено"
+                self.messages = [
+                    *preserved_prefix,
+                    {"role": "assistant", "content": f"Зроблено: {summary_text}."},
+                    {
+                        "role": "user",
+                        "content": "[Collapse-on-Green] Проміжні помилки прибрано. Якщо за початковою задачею ще є незавершені кроки — виконай їх; якщо все готово — дай фінальну відповідь.",
+                    },
+                ]
                 self.collapse_count += 1
             self._attempt_start_idx = None
             self._attempt_errors = 0

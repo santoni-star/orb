@@ -112,6 +112,7 @@ def parse_sse_stream(
     usage: dict[str, Any] = {}
     raw_non_sse: list[str] = []
     in_think_tag = False
+    tag_carry = ""
 
     for raw_line in lines:
         line = (
@@ -149,22 +150,36 @@ def parse_sse_stream(
         if c_chunk:
             content_parts.append(c_chunk)
             if on_stream is not None:
-                pending = c_chunk
+                pending = tag_carry + c_chunk
+                tag_carry = ""
                 while pending:
-                    if not in_think_tag and "<think>" in pending:
-                        before, rest = pending.split("<think>", 1)
+                    open_idx = pending.find("<think>") if not in_think_tag else -1
+                    close_idx = pending.find("</think>") if in_think_tag else -1
+                    if not in_think_tag and open_idx != -1:
+                        before = pending[:open_idx]
                         if before:
                             on_stream("text", before)
                         in_think_tag = True
-                        pending = rest
-                    elif in_think_tag and "</think>" in pending:
-                        inner, rest = pending.split("</think>", 1)
+                        pending = pending[open_idx + 7 :]
+                    elif in_think_tag and close_idx != -1:
+                        inner = pending[:close_idx]
                         if inner:
                             on_stream("thinking", inner)
                         in_think_tag = False
-                        pending = rest
+                        pending = pending[close_idx + 8 :]
                     else:
-                        on_stream("thinking" if in_think_tag else "text", pending)
+                        # Hold back trailing partial `<think>` / `</think>` prefix across chunk boundary
+                        target_tag = "</think>" if in_think_tag else "<think>"
+                        max_keep = min(len(pending), len(target_tag) - 1)
+                        carry_len = 0
+                        for k in range(max_keep, 0, -1):
+                            if target_tag.startswith(pending[-k:]):
+                                carry_len = k
+                                break
+                        emit = pending[:-carry_len] if carry_len else pending
+                        tag_carry = pending[-carry_len:] if carry_len else ""
+                        if emit:
+                            on_stream("thinking" if in_think_tag else "text", emit)
                         pending = ""
 
         for tc in delta.get("tool_calls") or []:
@@ -184,6 +199,9 @@ def parse_sse_stream(
                 slot["function"]["name"] += fn["name"]
             if fn.get("arguments"):
                 slot["function"]["arguments"] += fn["arguments"]
+
+    if on_stream is not None and tag_carry:
+        on_stream("thinking" if in_think_tag else "text", tag_carry)
 
     if raw_non_sse:
         return json.loads("\n".join(raw_non_sse))

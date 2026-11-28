@@ -16,7 +16,7 @@ from tools import TOOL_SCHEMAS, ToolRuntime
 
 
 SERVER_INTENT_RE = re.compile(
-    r"(?:порт[іу]?|port\s*\d+|\b\d{4,5}\s*порт|підніми|запусти\s+сервер|start\s+server|http\.server|localhost:\d+)",
+    r"(?:порт[іу]?|port\s*\d+|\b\d{4,5}\s*порт|підніми[^\n.]{0,40}(?:порт|сервер|сайт|http|\d{4,5})|запусти\s+сервер|start\s+server|http\.server|localhost:\d+)",
     re.IGNORECASE,
 )
 

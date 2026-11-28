@@ -7,6 +7,7 @@ from datetime import datetime
 import json
 import os
 from pathlib import Path
+import re
 import select
 import shutil
 import sys
@@ -123,13 +124,26 @@ def _focus_scroll_region() -> None:
     print(f"\033[{scroll_bottom};1H", end="", flush=True)
 
 
+_ANSI_STRIP_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
 def _render_block(lines: list[str], bg: str, fg: str = FG_TEXT, bold_first: bool = False) -> None:
     width, _ = _term_size()
     inner = max(20, width - 4)
     print()
     print(f"{bg}{' ' * width}{RESET}")
     for idx, raw_line in enumerate(lines):
-        wrapped = textwrap.wrap(raw_line, width=inner, replace_whitespace=False) or [""]
+        clean_line = _ANSI_STRIP_RE.sub("", str(raw_line)).replace("\r", "").expandtabs(4)
+        wrapped = (
+            textwrap.wrap(
+                clean_line,
+                width=inner,
+                replace_whitespace=False,
+                break_long_words=True,
+                break_on_hyphens=False,
+            )
+            or [""]
+        )
         for w_idx, chunk in enumerate(wrapped):
             style = BOLD if (bold_first and idx == 0 and w_idx == 0) else ""
             pad = " " * max(0, width - 2 - len(chunk))
@@ -152,34 +166,162 @@ def render_tool_block(header: str, output_lines: list[str], ok: bool = True, ela
     _render_block(lines, bg=BG_TOOL_OK if ok else BG_TOOL_ERR, fg=FG_TEXT if ok else FG_RED, bold_first=True)
 
 
+class _WinConsoleReader:
+    """Non-blocking Win32 ReadConsoleInputW reader (avoids CRT kbhit/getwch Unicode & focus hangs)."""
+
+    def __init__(self) -> None:
+        self._available = False
+        if os.name != "nt":
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class KEY_EVENT_RECORD(ctypes.Structure):
+                _fields_ = [
+                    ("bKeyDown", wintypes.BOOL),
+                    ("wRepeatCount", wintypes.WORD),
+                    ("wVirtualKeyCode", wintypes.WORD),
+                    ("wVirtualScanCode", wintypes.WORD),
+                    ("UnicodeChar", wintypes.WCHAR),
+                    ("dwControlKeyState", wintypes.DWORD),
+                ]
+
+            class EVENT_UNION(ctypes.Union):
+                _fields_ = [("KeyEvent", KEY_EVENT_RECORD), ("_pad", ctypes.c_byte * 16)]
+
+            class INPUT_RECORD(ctypes.Structure):
+                _fields_ = [("EventType", wintypes.WORD), ("Event", EVENT_UNION)]
+
+            k32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            h_in = k32.GetStdHandle(-10)  # STD_INPUT_HANDLE
+            mode = wintypes.DWORD()
+            if h_in and k32.GetConsoleMode(h_in, ctypes.byref(mode)):
+                self._k32 = k32
+                self._h_in = h_in
+                self._ctypes = ctypes
+                self._wintypes = wintypes
+                self._INPUT_RECORD = INPUT_RECORD
+                self._available = True
+        except Exception:
+            self._available = False
+
+    def poll(self, timeout: float = 0.05) -> str | None:
+        if not self._available:
+            return _poll_msvcrt(timeout)
+        cnt = self._wintypes.DWORD(0)
+        if not self._k32.GetNumberOfConsoleInputEvents(self._h_in, self._ctypes.byref(cnt)):
+            return _poll_msvcrt(timeout)
+        if cnt.value == 0:
+            if timeout > 0:
+                time.sleep(timeout)
+            return None
+
+        vk_nav = {
+            0x26: "UP",
+            0x28: "DOWN",
+            0x25: "LEFT",
+            0x27: "RIGHT",
+            0x24: "HOME",
+            0x23: "END",
+            0x2E: "DEL",
+        }
+        rec = self._INPUT_RECORD()
+        read_cnt = self._wintypes.DWORD(0)
+        for _ in range(min(32, int(cnt.value))):
+            if not self._k32.ReadConsoleInputW(self._h_in, self._ctypes.byref(rec), 1, self._ctypes.byref(read_cnt)) or read_cnt.value == 0:
+                break
+            if rec.EventType != 0x0001:  # KEY_EVENT
+                continue
+            ke = rec.Event.KeyEvent
+            if not ke.bKeyDown:
+                continue
+            vk = int(ke.wVirtualKeyCode)
+            ch = str(ke.UnicodeChar or "")
+            ctrl_state = int(ke.dwControlKeyState)
+            ctrl_held = bool(ctrl_state & 0x000C) and not bool(ctrl_state & 0x0001)  # Ctrl without AltGr
+            if vk == 0x25 and ctrl_held:
+                return "CTRL_LEFT"
+            if vk == 0x27 and ctrl_held:
+                return "CTRL_RIGHT"
+            if vk in vk_nav:
+                return vk_nav[vk]
+            if vk == 0x08:
+                return "CTRL_BACKSPACE" if ctrl_held else "BACKSPACE"
+            if vk == 0x09:
+                return "TAB"
+            if vk == 0x0D:
+                return "ENTER"
+            if ch == "\x03":
+                raise KeyboardInterrupt
+            if ch == "\x04":
+                raise EOFError
+            if ch == "\x17":
+                return "CTRL_BACKSPACE"
+            if ch and ch != "\x00" and ch.isprintable():
+                return ch
+        return None
+
+
+_WIN_READER: _WinConsoleReader | None = None
+
+
 def _read_key_windows() -> str:
     import msvcrt
 
     ch = msvcrt.getwch()
     if ch in ("\x00", "\xe0"):
-        # Avoid blocking indefinitely if a lone prefix byte arrived
         if not msvcrt.kbhit():
             time.sleep(0.01)
             if not msvcrt.kbhit():
                 return ""
         code = msvcrt.getwch()
-        return {"H": "UP", "P": "DOWN", "K": "LEFT", "M": "RIGHT", "G": "HOME", "O": "END", "S": "DEL"}.get(code, "")
+        return {
+            "H": "UP",
+            "P": "DOWN",
+            "K": "LEFT",
+            "M": "RIGHT",
+            "G": "HOME",
+            "O": "END",
+            "S": "DEL",
+            "s": "CTRL_LEFT",
+            "t": "CTRL_RIGHT",
+        }.get(code, "")
     if ch == "\x1b":
-        # Consume optional VT escape sequence (e.g. from Windows Terminal) without blocking
         if msvcrt.kbhit():
             nxt = msvcrt.getwch()
-            if nxt == "[" and msvcrt.kbhit():
+            if nxt == "O" and msvcrt.kbhit():
                 code = msvcrt.getwch()
-                if code in ("A", "B", "C", "D", "H", "F"):
-                    return {"A": "UP", "B": "DOWN", "C": "RIGHT", "D": "LEFT", "H": "HOME", "F": "END"}[code]
-                if code == "3" and msvcrt.kbhit():
-                    msvcrt.getwch()
-                    return "DEL"
+                return {"A": "UP", "B": "DOWN", "C": "RIGHT", "D": "LEFT", "H": "HOME", "F": "END"}.get(code, "")
+            if nxt == "[" and msvcrt.kbhit():
+                seq = []
+                for _ in range(6):
+                    c = msvcrt.getwch()
+                    seq.append(c)
+                    if c.isalpha() or c == "~" or not msvcrt.kbhit():
+                        break
+                tail = "".join(seq)
+                vt_map = {
+                    "A": "UP",
+                    "B": "DOWN",
+                    "C": "RIGHT",
+                    "D": "LEFT",
+                    "H": "HOME",
+                    "F": "END",
+                    "1~": "HOME",
+                    "4~": "END",
+                    "3~": "DEL",
+                    "1;5C": "CTRL_RIGHT",
+                    "1;5D": "CTRL_LEFT",
+                }
+                return vt_map.get(tail, "")
         return ""
     if ch == "\r":
         return "ENTER"
-    if ch == "\x08":
+    if ch in ("\x08", "\x7f"):
         return "BACKSPACE"
+    if ch == "\x17":
+        return "CTRL_BACKSPACE"
     if ch == "\t":
         return "TAB"
     if ch == "\x03":
@@ -187,6 +329,16 @@ def _read_key_windows() -> str:
     if ch == "\x04":
         raise EOFError
     return ch
+
+
+def _poll_msvcrt(timeout: float = 0.05) -> str | None:
+    import msvcrt
+
+    if msvcrt.kbhit():
+        return _read_key_windows()
+    if timeout > 0:
+        time.sleep(timeout)
+    return None
 
 
 def _read_key_posix() -> str:
@@ -199,19 +351,40 @@ def _read_key_posix() -> str:
         tty.setraw(fd)
         ch = sys.stdin.read(1)
         if ch == "\x1b":
+            if not select.select([sys.stdin], [], [], 0.02)[0]:
+                return ""
             nxt = sys.stdin.read(1)
-            if nxt == "[":
+            if nxt == "O" and select.select([sys.stdin], [], [], 0.02)[0]:
                 code = sys.stdin.read(1)
-                if code in ("A", "B", "C", "D", "H", "F"):
-                    return {"A": "UP", "B": "DOWN", "C": "RIGHT", "D": "LEFT", "H": "HOME", "F": "END"}[code]
-                if code == "3":
-                    sys.stdin.read(1)
-                    return "DEL"
+                return {"A": "UP", "B": "DOWN", "C": "RIGHT", "D": "LEFT", "H": "HOME", "F": "END"}.get(code, "")
+            if nxt == "[" and select.select([sys.stdin], [], [], 0.02)[0]:
+                seq = []
+                for _ in range(6):
+                    c = sys.stdin.read(1)
+                    seq.append(c)
+                    if c.isalpha() or c == "~" or not select.select([sys.stdin], [], [], 0.01)[0]:
+                        break
+                tail = "".join(seq)
+                return {
+                    "A": "UP",
+                    "B": "DOWN",
+                    "C": "RIGHT",
+                    "D": "LEFT",
+                    "H": "HOME",
+                    "F": "END",
+                    "1~": "HOME",
+                    "4~": "END",
+                    "3~": "DEL",
+                    "1;5C": "CTRL_RIGHT",
+                    "1;5D": "CTRL_LEFT",
+                }.get(tail, "")
             return ""
         if ch in ("\r", "\n"):
             return "ENTER"
         if ch in ("\x7f", "\x08"):
             return "BACKSPACE"
+        if ch == "\x17":
+            return "CTRL_BACKSPACE"
         if ch == "\t":
             return "TAB"
         if ch == "\x03":
@@ -224,13 +397,11 @@ def _read_key_posix() -> str:
 
 
 def _poll_key_nonblocking(timeout: float = 0.05) -> str | None:
+    global _WIN_READER
     if os.name == "nt":
-        import msvcrt
-
-        if msvcrt.kbhit():
-            return _read_key_windows()
-        time.sleep(timeout)
-        return None
+        if _WIN_READER is None:
+            _WIN_READER = _WinConsoleReader()
+        return _WIN_READER.poll(timeout)
     ready, _, _ = select.select([sys.stdin], [], [], timeout)
     if ready:
         return _read_key_posix()
@@ -238,43 +409,76 @@ def _poll_key_nonblocking(timeout: float = 0.05) -> str | None:
 
 
 class _LiveInputState:
-    """Shared non-blocking line editor state."""
+    """Shared non-blocking line editor state with horizontal cursor scrolling."""
 
     def __init__(self, prompt_text: str, history: list[str]) -> None:
         self.prompt_text = prompt_text
         self.history = history
         self.buf: list[str] = []
         self.cursor = 0
+        self.view_start = 0
         self.hist_idx = len(history)
         self.draft = ""
+        self.showing_hints = False
 
-    def redraw(self) -> None:
+    def _window(self) -> tuple[str, int, int, int]:
         width, rows = _term_size()
         dock_row = rows - 2
+        visible_prompt_len = 5  # "orb> "
+        max_buf = max(10, width - visible_prompt_len - 1)
+        if self.cursor < self.view_start:
+            self.view_start = self.cursor
+        elif self.cursor > self.view_start + max_buf:
+            self.view_start = self.cursor - max_buf
+        text = "".join(self.buf)
+        if self.view_start > len(text):
+            self.view_start = max(0, len(text) - max_buf)
+        shown = text[self.view_start : self.view_start + max_buf]
+        cur_col = visible_prompt_len + max(0, self.cursor - self.view_start) + 1
+        return shown, dock_row, cur_col, width
+
+    def cursor_pos(self) -> tuple[int, int]:
+        _, dock_row, cur_col, _ = self._window()
+        return dock_row, cur_col
+
+    def redraw(self, on_clear_hints: Any | None = None) -> None:
+        shown, dock_row, cur_col, width = self._window()
+        _, rows = _term_size()
         text = "".join(self.buf)
         matches = match_slash_commands(text)
         if matches:
+            self.showing_hints = True
             hint = "Tab: " + "  ".join(f"{c} ({d})" for c, d in matches[:3])
             print(f"\033[{rows};1H\033[K{FG_CYAN}{hint[:width]}{RESET}", end="")
-        visible_prompt_len = 5
-        max_buf = max(10, width - visible_prompt_len - 1)
-        shown = text[-max_buf:] if len(text) > max_buf else text
-        offset = len(text) - len(shown)
-        cur_col = visible_prompt_len + max(0, self.cursor - offset) + 1
+        elif self.showing_hints:
+            self.showing_hints = False
+            if on_clear_hints is not None:
+                on_clear_hints()
         print(f"\033[{dock_row};1H\033[K{self.prompt_text}{shown}\033[{dock_row};{cur_col}H", end="", flush=True)
 
     def handle_key(self, key: str) -> str | None:
         if key == "ENTER":
-            submitted = "".join(self.buf).strip()
+            submitted = "".join(self.buf).strip().strip("\ufeff").strip()
             self.buf.clear()
             self.cursor = 0
+            self.view_start = 0
             self.hist_idx = len(self.history)
             self.draft = ""
+            self.showing_hints = False
             return submitted
         if key == "BACKSPACE":
-            if cursor := self.cursor:
-                self.buf.pop(cursor - 1)
+            if self.cursor > 0:
+                self.buf.pop(self.cursor - 1)
                 self.cursor -= 1
+        elif key == "CTRL_BACKSPACE":
+            if self.cursor > 0:
+                pos = self.cursor
+                while pos > 0 and self.buf[pos - 1].isspace():
+                    pos -= 1
+                while pos > 0 and not self.buf[pos - 1].isspace():
+                    pos -= 1
+                del self.buf[pos : self.cursor]
+                self.cursor = pos
         elif key == "DEL":
             if self.cursor < len(self.buf):
                 self.buf.pop(self.cursor)
@@ -282,6 +486,21 @@ class _LiveInputState:
             self.cursor -= 1
         elif key == "RIGHT" and self.cursor < len(self.buf):
             self.cursor += 1
+        elif key == "CTRL_LEFT":
+            pos = self.cursor
+            while pos > 0 and self.buf[pos - 1].isspace():
+                pos -= 1
+            while pos > 0 and not self.buf[pos - 1].isspace():
+                pos -= 1
+            self.cursor = pos
+        elif key == "CTRL_RIGHT":
+            pos = self.cursor
+            n = len(self.buf)
+            while pos < n and not self.buf[pos].isspace():
+                pos += 1
+            while pos < n and self.buf[pos].isspace():
+                pos += 1
+            self.cursor = pos
         elif key == "HOME":
             self.cursor = 0
         elif key == "END":
@@ -307,6 +526,20 @@ class _LiveInputState:
             self.buf.insert(self.cursor, key)
             self.cursor += 1
         return None
+
+
+def format_self_update_line(update_info: dict[str, Any] | None) -> str:
+    """Format a single TUI status line describing the self_update result."""
+    if not update_info:
+        return "версія актуальна"
+    status = update_info.get("status")
+    old_sha = str(update_info.get("old_sha") or "")
+    new_sha = str(update_info.get("new_sha") or update_info.get("version_sha") or "")
+    if status == "updated" and old_sha and new_sha:
+        return f"ORB оновлено з {old_sha} на {new_sha}"
+    if status == "up_to_date":
+        return f"версія актуальна ({new_sha})" if new_sha else "версія актуальна"
+    return str(update_info.get("message") or "оновлення пропущено, локальні зміни")
 
 
 def format_stat_lines(log_path: Path, last_metrics: dict[str, Any], last_elapsed_s: float = 0.0) -> list[str]:
@@ -475,32 +708,44 @@ def run_tui(workdir: Path | None = None) -> None:
     last_elapsed_s = 0.0
     last_metrics: dict[str, Any] = {}
 
-    is_tty = sys.stdin.isatty()
-    print("\033[2J\033[H", end="")
-    _setup_scroll_region()
+    is_tty = sys.stdin.isatty() and sys.stdout.isatty()
+    if is_tty:
+        print("\033[2J\033[H", end="")
+        _setup_scroll_region()
     print_header(cfg, configured_max_steps, verbose)
+    from orb import self_update as _orb_self_update
+
+    su_info = _orb_self_update(Path(__file__).resolve().parent)
+    print(f"  {FG_CYAN}{format_self_update_line(su_info)}{RESET}")
 
     cmd_history: list[str] = []
     prompt_queue: deque[str] = deque()
     input_state = _LiveInputState(f"{FG_CYAN}orb>{RESET} ", cmd_history)
     active_thread: threading.Thread | None = None
     cancel_event = threading.Event()
+    last_term_size = _term_size()
+
+    def _draw_status_only(is_running: bool | None = None) -> None:
+        if not is_tty:
+            return
+        flag = is_running if is_running is not None else (active_thread is not None and active_thread.is_alive())
+        draw_bottom_dock(
+            cfg,
+            last_steps,
+            configured_max_steps,
+            last_prompt_tokens,
+            total_prompt_tokens,
+            total_completion_tokens,
+            running=flag,
+            queue_len=len(prompt_queue),
+        )
 
     def _refresh_dock(is_running: bool | None = None) -> None:
+        if not is_tty:
+            return
         with _TERM_LOCK:
-            flag = is_running if is_running is not None else (active_thread is not None and active_thread.is_alive())
-            draw_bottom_dock(
-                cfg,
-                last_steps,
-                configured_max_steps,
-                last_prompt_tokens,
-                total_prompt_tokens,
-                total_completion_tokens,
-                running=flag,
-                queue_len=len(prompt_queue),
-            )
-            if is_tty:
-                input_state.redraw()
+            _draw_status_only(is_running=is_running)
+            input_state.redraw(on_clear_hints=_draw_status_only)
 
     def _start_task(line: str) -> None:
         nonlocal active_thread
@@ -518,6 +763,7 @@ def run_tui(workdir: Path | None = None) -> None:
             with _TERM_LOCK:
                 width, rows = _term_size()
                 scroll_bottom = max(4, rows - DOCK_HEIGHT)
+                wrap_col = max(10, width - 1)
                 col = int(stream_state["col"])
                 print(f"\033[{scroll_bottom};{col}H", end="")
                 if stream_state["kind"] != s_kind:
@@ -530,23 +776,37 @@ def run_tui(workdir: Path | None = None) -> None:
                 if s_kind == "text" and chunk.strip():
                     stream_state["has_streamed_text"] = True
                 color = ITALIC + FG_THINK if s_kind == "thinking" else FG_TEXT
+                seg: list[str] = []
                 for ch in chunk:
-                    if ch == "\n":
-                        print(RESET)
-                        col = 1
-                    elif ch == "\r":
+                    if ch == "\r":
                         continue
-                    else:
-                        if col >= width:
-                            print(RESET)
+                    if ch == "\t":
+                        ch = "    "
+                    if ch == "\n":
+                        if seg:
+                            print(f"{color}{''.join(seg)}{RESET}", end="")
+                            seg.clear()
+                        print()
+                        col = 1
+                        continue
+                    for unit in ch:
+                        if col > wrap_col:
+                            if seg:
+                                print(f"{color}{''.join(seg)}{RESET}", end="")
+                                seg.clear()
+                            print()
                             col = 1
-                        print(f"{color}{ch}{RESET}", end="")
+                        seg.append(unit)
                         col += 1
-                print("", end="", flush=True)
+                if seg:
+                    print(f"{color}{''.join(seg)}{RESET}", end="")
                 stream_state["col"] = col
                 stream_state["has_streamed"] = True
                 if is_tty:
-                    input_state.redraw()
+                    d_row, d_col = input_state.cursor_pos()
+                    print(f"\033[{d_row};{d_col}H", end="", flush=True)
+                else:
+                    print("", end="", flush=True)
 
         def _on_event(ev: dict[str, Any]) -> None:
             with _TERM_LOCK:
@@ -557,7 +817,7 @@ def run_tui(workdir: Path | None = None) -> None:
                     stream_state["col"] = 1
                 print_single_event(ev, ev_state, verbose=verbose, skip_thinking=stream_state["has_streamed"])
                 if is_tty:
-                    input_state.redraw()
+                    input_state.redraw(on_clear_hints=_draw_status_only)
 
         def _worker() -> None:
             nonlocal last_steps, last_prompt_tokens, total_prompt_tokens, total_completion_tokens
@@ -602,6 +862,7 @@ def run_tui(workdir: Path | None = None) -> None:
 
     def _handle_line(line: str) -> bool:
         nonlocal configured_max_steps, verbose
+        line = line.strip().strip("\ufeff").strip()
         if not line:
             return True
         if not cmd_history or cmd_history[-1] != line:
@@ -674,6 +935,12 @@ def run_tui(workdir: Path | None = None) -> None:
     try:
         _refresh_dock()
         while True:
+            cur_size = _term_size()
+            if is_tty and cur_size != last_term_size:
+                last_term_size = cur_size
+                with _TERM_LOCK:
+                    globals()["_LAST_SCROLL_BOTTOM"] = 0
+                    _refresh_dock()
             if active_thread is not None and not active_thread.is_alive():
                 active_thread = None
                 if prompt_queue:
@@ -724,7 +991,8 @@ def run_tui(workdir: Path | None = None) -> None:
                 break
             if not did_submit and (tuple(input_state.buf), input_state.cursor) != before_snap:
                 with _TERM_LOCK:
-                    input_state.redraw()
+                    input_state.redraw(on_clear_hints=_draw_status_only)
     finally:
         runtime.cleanup_processes()
-        _reset_scroll_region()
+        if is_tty:
+            _reset_scroll_region()
