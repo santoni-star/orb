@@ -83,7 +83,9 @@ class _SimpleDOMParser(HTMLParser):
                 break
 
     def handle_data(self, data: str) -> None:
-        if not self._in_ignored and self._stack:
+        if not self._stack:
+            return
+        if not self._in_ignored or self._stack[-1].tag in ("script", "style"):
             self._stack[-1].text += data
 
 
@@ -292,20 +294,62 @@ class BehavioralValidator:
         return all(r.ok for r in results), results
 
 
+def _matches_simple_selector(node: DOMNode, token: str) -> bool:
+    """Match a single compound CSS token such as `tag`, `#id`, `.cls`, `tag#id.cls`, `[attr=val]`."""
+    import re
+
+    tok = token.strip()
+    if not tok or node.tag == "document":
+        return False
+
+    # Extract optional [attr=val] predicates
+    for attr, val in re.findall(r"\[([^\]=]+)=([^\]]+)\]", tok):
+        if node.attrs.get(attr.strip()) != val.strip("\"' "):
+            return False
+    tok = re.sub(r"\[[^\]]+\]", "", tok).strip()
+
+    parts = re.findall(r"([#.]?[A-Za-z0-9_-]+|\*)", tok)
+    if not parts:
+        return False
+    for part in parts:
+        if part == "*":
+            continue
+        if part.startswith("#"):
+            if node.attrs.get("id") != part[1:]:
+                return False
+        elif part.startswith("."):
+            if part[1:] not in node.attrs.get("class", "").split():
+                return False
+        else:
+            if node.tag != part.lower():
+                return False
+    return True
+
+
 def _select_nodes(dom: DOMNode, selector: str) -> list[DOMNode]:
-    """Minimal CSS selector matcher for #id, .class, [attr=val], or tag."""
+    """Minimal CSS selector matcher supporting #id, .class, tag, compound `tag#id.cls`, `[attr=val]`, lists."""
     sel = selector.strip()
-    if sel.startswith("#"):
-        node = dom.get_by_id(sel[1:])
-        return [node] if node is not None else []
-    if sel.startswith("."):
-        cls = sel[1:]
-        return dom.find_all(lambda n: cls in n.attrs.get("class", "").split())
-    if sel.startswith("[") and sel.endswith("]") and "=" in sel:
-        attr, val = sel[1:-1].split("=", 1)
-        val = val.strip("\"'")
-        return dom.find_all(lambda n: n.attrs.get(attr.strip()) == val)
-    return dom.find_all(lambda n: n.tag == sel.lower())
+    if not sel:
+        return []
+    found: list[DOMNode] = []
+    seen: set[int] = set()
+    for branch in sel.split(","):
+        chain = [p for p in branch.strip().replace(">", " ").split() if p]
+        if not chain:
+            continue
+        candidates = [dom]
+        for token in chain:
+            next_cands: list[DOMNode] = []
+            for base in candidates:
+                for node in base.find_all(lambda n, t=token: _matches_simple_selector(n, t)):
+                    if node is not base:
+                        next_cands.append(node)
+            candidates = next_cands
+        for n in candidates:
+            if id(n) not in seen:
+                seen.add(id(n))
+                found.append(n)
+    return found
 
 
 class RuleValidator:

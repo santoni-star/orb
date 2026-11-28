@@ -286,10 +286,18 @@ def format_stat_lines(
     avg_res = agg.get("average_resolution_steps", 0.0)
     line7 = f"7. Допуск    : admitted_rules={adm}, resolved_by_edit={res_edit}, avg_steps={avg_res}"
 
-    # Line 8: Subagent delegation vs skipped nodes
+    # Line 8: Subagent delegation (file vs step threshold + threshold_source) vs skipped nodes
     sub_chosen = int(metrics.get("subagent_calls", 0)) or agg.get("subagent_calls", 0)
+    sub_file = int(metrics.get("subagent_calls_file", 0)) or agg.get("subagent_calls_file", 0)
+    sub_step = int(metrics.get("subagent_calls_step", 0)) or agg.get("subagent_calls_step", 0)
+    t_src = agg.get("threshold_source")
+    if not t_src or t_src == "none":
+        t_src = "file" if sub_file else ("step" if sub_step else "none")
     skipped = int(metrics.get("nodes_skipped", 0)) or agg.get("nodes_skipped", 0)
-    line8 = f"8. Делегув.  : subagent_calls={sub_chosen}, skipped={skipped}"
+    line8 = (
+        f"8. Делегув.  : subagent_calls={sub_chosen} (file={sub_file}/step={sub_step}), "
+        f"threshold_source={t_src}, skipped={skipped}"
+    )
     return [line1, line2, line3, line4, line5, line6, line7, line8]
 
 

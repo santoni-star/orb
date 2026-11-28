@@ -14,14 +14,32 @@ class NetPlugin:
 
     def setup(self, ctx: Any) -> None:
         def extract_host(cmd: str) -> str | None:
-            match = re.search(r"curl\s+(\S+)", cmd)
-            if not match:
+            if not re.search(r"\bcurl\b", cmd):
                 return None
-            raw = match.group(1).strip("\"'")
-            if "://" not in raw:
-                raw = f"https://{raw}"
-            parsed = urlparse(raw)
-            return parsed.hostname
+            # Find an explicit URL first (ignores flags like `curl -s` or `-H "..."`)
+            url_match = re.search(r"https?://[^\s\"']+", cmd)
+            if url_match:
+                return urlparse(url_match.group(0)).hostname
+            # Fallback for bare host like `curl wttr.in` skipping `-flags`
+            tokens = re.findall(r'"[^"]*"|\'[^\']*\'|\S+', cmd)
+            seen_curl = False
+            skip_next = False
+            for tok in tokens:
+                clean = tok.strip("\"'")
+                if not seen_curl:
+                    if clean == "curl":
+                        seen_curl = True
+                    continue
+                if skip_next:
+                    skip_next = False
+                    continue
+                if clean.startswith("-"):
+                    if clean in ("-H", "-A", "-X", "-d", "-o", "--header", "--data", "--output", "--user-agent"):
+                        skip_next = True
+                    continue
+                parsed = urlparse(f"https://{clean}" if "://" not in clean else clean)
+                return parsed.hostname
+            return None
 
         def is_allowed(host: str | None) -> bool:
             if not host:

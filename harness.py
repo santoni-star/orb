@@ -17,6 +17,7 @@ import importlib.util
 import inspect
 import json
 from pathlib import Path
+import re
 import time
 from typing import Any, Callable, Protocol, runtime_checkable
 
@@ -152,6 +153,7 @@ class Context:
     metrics: Metrics = field(default_factory=Metrics)
     rollback_on_teardown: bool = False
     command_runner: Callable[[str], str] | None = None
+    last_threshold_source: str = ""
 
     def resolve_path(self, rel_or_abs: str) -> Path:
         p = Path(rel_or_abs)
@@ -591,6 +593,27 @@ class AdmittedToolCall:
         return round(sum(self.resolution_steps) / len(self.resolution_steps), 2)
 
 
+_NODE_FILE_RE = re.compile(
+    r"(?<![A-Za-z0-9_./-])([A-Za-z0-9_./-]*[A-Za-z0-9_-]+\.(?:html?|jsx?|tsx?|s?css|py|json|md|txt|ya?ml|sql|sh))(?![A-Za-z0-9_])"
+)
+DEFAULT_SUBAGENT_STEP_THRESHOLD = 5
+DEFAULT_SUBAGENT_TOKEN_LIMIT = 5000
+
+
+def extract_node_files(text: str) -> list[str]:
+    """Extract unique file references (.html, .js, .css, .py, .json, etc.) from node text."""
+    seen: set[str] = set()
+    files: list[str] = []
+    for match in _NODE_FILE_RE.finditer(text or ""):
+        candidate = match.group(1)
+        if candidate.startswith("./"):
+            candidate = candidate[2:]
+        if candidate not in seen:
+            seen.add(candidate)
+            files.append(candidate)
+    return files
+
+
 class Orchestrator:
     """Stage 5: Runs the model-tool-validator loop until green, stall, circuit-break, or budget exhaustion."""
 
@@ -686,10 +709,140 @@ class Orchestrator:
         steps = 0
         report = ""
         reviewed_rule_nodes: set[str] = set()
+        weak_rule_rejections: dict[str, int] = {}
+        max_weak_rule_rejections = 2
         node_failures: dict[str, int] = {}
+        node_steps: dict[str, int] = {}
+        auto_subagent_nodes: set[str] = set()
         pending_fixes: list[dict[str, Any]] = []
         admitted = AdmittedToolCall()
         force_rewrite_node: str | None = None
+
+        def _run_subagent_with_loop(
+            node_dict: dict[str, Any],
+            max_tok: int = DEFAULT_SUBAGENT_TOKEN_LIMIT,
+            threshold_source: str | None = None,
+            sibling_summaries: list[str] | None = None,
+        ) -> dict[str, Any]:
+            assert ctx.run_subagent is not None
+            req_id = str(node_dict.get("id") or "sub")
+            tool_descs = {
+                t: desc
+                for t, desc in (
+                    ("read", "Read file"),
+                    ("write", "Write file"),
+                    ("edit", "Edit file"),
+                    ("check", "Validate HTML"),
+                )
+                if t in ctx.services
+            } or {"read": "Read file", "write": "Write file", "edit": "Edit file"}
+
+            def _sub_runner(sub_ctx: dict[str, Any]) -> dict[str, Any]:
+                sub_id = f"sub_{req_id}_{steps}"
+                files_touched: list[str] = []
+                total_tokens = 0
+                sub_steps = 0
+                sub_report = ""
+                last_summary = ""
+                sub_tools = [t for t in ("read", "write", "edit", "check") if t in ctx.services]
+                for s_step in range(4):
+                    call_ctx = dict(sub_ctx)
+                    call_ctx["sub_session_id"] = sub_id
+                    call_ctx["step"] = s_step
+                    call_ctx["max_steps"] = 4
+                    if s_step == 0 and isinstance(sub_ctx.get("tools"), dict) and sub_tools:
+                        call_ctx["tools"] = {t: sub_ctx["tools"].get(t, t) for t in sub_tools}
+                    elif sub_tools:
+                        call_ctx["tools"] = sub_tools
+                    if s_step > 0:
+                        call_ctx["report"] = sub_report
+                    sub_res = self.model_adapter(call_ctx)
+                    if "status" in sub_res and "result" in sub_res and "files_touched" in sub_res:
+                        return sub_res
+                    sub_steps += 1
+                    usage = sub_res.get("usage") or {}
+                    tok = int(usage.get("total", 0) or 0) or max(1, len(str(sub_res)) // 4)
+                    total_tokens += tok
+                    act = sub_res.get("action")
+                    if act == "tool_call":
+                        t_name = str(sub_res.get("tool") or "")
+                        t_args = sub_res.get("args") or {}
+                        t_fn = ctx.services.get(t_name) if t_name in sub_tools else None
+                        if t_fn is None:
+                            sub_report = f"Інструмент '{t_name}' недоступний у subagent."
+                        else:
+                            wrapped_fn = safe_execute(tag="task", logger_getter=lambda *a, **kw: ctx.logger)(t_fn)
+                            out = wrapped_fn(**t_args)
+                            if out["ok"]:
+                                sub_report = str(out["result"])
+                                if t_name in ("write", "edit") and t_args.get("path"):
+                                    p_str = str(t_args["path"])
+                                    if p_str not in files_touched:
+                                        files_touched.append(p_str)
+                            else:
+                                sub_report = str(out["error"])
+                        if total_tokens > max_tok:
+                            break
+                        continue
+                    last_summary = str(sub_res.get("summary") or sub_res.get("result") or sub_report or "Subagent completed")
+                    break
+                return {
+                    "status": "partial" if total_tokens > max_tok else "done",
+                    "result": last_summary or sub_report or "Subagent completed",
+                    "files_touched": files_touched,
+                    "next_steps": [],
+                    "tokens_used": total_tokens,
+                    "steps_used": max(1, sub_steps),
+                }
+
+            kwargs: dict[str, Any] = {
+                "node": node_dict,
+                "runner": _sub_runner,
+                "sibling_summaries": list(sibling_summaries or []),
+                "tool_descriptions": tool_descs,
+                "token_limit": max_tok,
+            }
+            if threshold_source is not None and "threshold_source" in inspect.signature(ctx.run_subagent).parameters:
+                kwargs["threshold_source"] = threshold_source
+            elif threshold_source is not None:
+                if threshold_source == "file":
+                    ctx.metrics.inc("subagent_calls_file")
+                    ctx.last_threshold_source = "file"
+                elif threshold_source == "step":
+                    ctx.metrics.inc("subagent_calls_step")
+                    ctx.last_threshold_source = "step"
+
+            sub_out = ctx.run_subagent(**kwargs)
+            if sub_out.get("status") == "partial":
+                ctx.logger.log(
+                    "task",
+                    "subagent_partial_retry",
+                    f"Повтор subagent для {req_id} після partial",
+                    str(sub_out.get("result", "")),
+                    data={"node_id": req_id, "threshold_source": threshold_source},
+                )
+                refined_node = dict(node_dict)
+                refined_node["description"] = (
+                    f"УТОЧНЕНО: заверши стисло (<= {max_tok} токенів). "
+                    f"Залишок: {sub_out.get('next_steps') or sub_out.get('result', '')}. "
+                    f"Початкове завдання: {node_dict.get('description', '')}"
+                )
+                kwargs["node"] = refined_node
+                sub_out = ctx.run_subagent(**kwargs)
+            return sub_out
+
+        def _is_final_remaining_node(node: PlanNode | None) -> bool:
+            if plan_root is None or node is None:
+                return True
+            stack = [plan_root]
+            leaves: list[PlanNode] = []
+            while stack:
+                cur_n = stack.pop()
+                if cur_n.children:
+                    stack.extend(cur_n.children)
+                else:
+                    leaves.append(cur_n)
+            return all(lf is node or lf.status in ("done", "skipped") for lf in leaves)
 
         def analyze_and_skip(node: PlanNode, failure_text: str) -> None:
             """After max_node_retries: ask the model why the node failed, log node_analysis, skip the node."""
@@ -770,6 +923,81 @@ class Orchestrator:
                             node_id=active_node.id, **{"from": "pending", "to": "in_progress"},
                         )
 
+                    # Stage 1/3 threshold evaluation:
+                    # - 2+ independent files in node text -> file threshold split (1 file per subagent)
+                    # - 1 file -> stay in parent (never trigger step threshold fallback)
+                    # - 0 files -> fallback to step threshold (5 steps) when node_steps reaches threshold
+                    if ctx.run_subagent is not None and not active_node.children and active_node.id not in auto_subagent_nodes:
+                        node_text = f"{active_node.title}\n{active_node.description}"
+                        detected_files = extract_node_files(node_text)
+                        if len(detected_files) >= 2:
+                            auto_subagent_nodes.add(active_node.id)
+                            sub_results: list[dict[str, Any]] = []
+                            sibling_notes: list[str] = []
+                            self._log_plan_event(
+                                ctx, "subagent_file_split",
+                                f"Розбиття {active_node.id} на {len(detected_files)} файл-субагентів",
+                                ", ".join(detected_files),
+                                node_id=active_node.id, files=detected_files, threshold_source="file",
+                            )
+                            for f_idx, fname in enumerate(detected_files, 1):
+                                file_node = {
+                                    "id": f"{active_node.id}_f{f_idx}",
+                                    "title": f"{fname}",
+                                    "description": f"Файл: {fname}. {active_node.description or active_node.title}",
+                                    "target_file": fname,
+                                }
+                                sub_out = _run_subagent_with_loop(
+                                    file_node,
+                                    max_tok=DEFAULT_SUBAGENT_TOKEN_LIMIT,
+                                    threshold_source="file",
+                                    sibling_summaries=sibling_notes,
+                                )
+                                sub_results.append(sub_out)
+                                sibling_notes.append(f"{fname}: {sub_out.get('status')} — {str(sub_out.get('result', ''))[:100]}")
+                            report = json.dumps(sub_results, ensure_ascii=False)
+                            all_sub_done = all(r.get("status") == "done" for r in sub_results)
+                            if all_sub_done:
+                                old = active_node.status
+                                active_node.set_status("done")
+                                self._log_plan_event(
+                                    ctx, "status", f"{active_node.id} -> done", active_node.title,
+                                    node_id=active_node.id, **{"from": old, "to": "done"}, threshold_source="file",
+                                )
+                                self._promote_done_ancestors(plan_root, active_node.id, ctx)
+                            else:
+                                old = active_node.status
+                                active_node.set_status("failed")
+                                self._log_plan_event(
+                                    ctx, "status", f"{active_node.id} -> failed", report,
+                                    node_id=active_node.id, **{"from": old, "to": "failed"}, threshold_source="file",
+                                )
+                            continue
+
+                        if len(detected_files) == 0 and node_steps.get(active_node.id, 0) >= DEFAULT_SUBAGENT_STEP_THRESHOLD:
+                            auto_subagent_nodes.add(active_node.id)
+                            self._log_plan_event(
+                                ctx, "subagent_step_fallback",
+                                f"Кроковий fallback (5 кроків) для {active_node.id}",
+                                f"steps={node_steps[active_node.id]}",
+                                node_id=active_node.id, threshold_source="step",
+                            )
+                            sub_out = _run_subagent_with_loop(
+                                active_node.to_dict(),
+                                max_tok=DEFAULT_SUBAGENT_TOKEN_LIMIT,
+                                threshold_source="step",
+                            )
+                            report = json.dumps(sub_out, ensure_ascii=False)
+                            if sub_out.get("status") == "done":
+                                old = active_node.status
+                                active_node.set_status("done")
+                                self._log_plan_event(
+                                    ctx, "status", f"{active_node.id} -> done", active_node.title,
+                                    node_id=active_node.id, **{"from": old, "to": "done"}, threshold_source="step",
+                                )
+                                self._promote_done_ancestors(plan_root, active_node.id, ctx)
+                                continue
+
                 if steps >= self.max_steps:
                     status = "budget"
                     ctx.metrics.inc("budget_exhausted")
@@ -792,7 +1020,9 @@ class Orchestrator:
                 ):
                     rules_to_review = list(active_node.validation_rules)
                     reject_reason = ""
+                    review_reason = ""
                     if not rules_to_review:
+                        review_reason = "порожній список правил"
                         reject_reason = f"WeakValidationRulesError: викликай rewrite_node для {active_node.id} з оновленими validation_rules"
                     else:
                         review_payload = {
@@ -803,27 +1033,53 @@ class Orchestrator:
                         }
                         review_res = self.model_adapter(review_payload)
                         if review_res.get("accept", True) is False or review_res.get("reject_weak") is True:
-                            reject_reason = f"WeakValidationRulesError: викликай rewrite_node для {active_node.id} з оновленими validation_rules"
+                            review_reason = str(review_res.get("reason") or "правила надто слабкі").strip()
+                            reject_reason = f"WeakValidationRulesError ({review_reason}): викликай rewrite_node для {active_node.id} з оновленими validation_rules"
 
                     if reject_reason:
-                        ctx.metrics.inc("rules_rejected", max(1, len(rules_to_review)))
-                        report = reject_reason
-                        if reject_reason not in ctx.hints:
-                            ctx.hints.append(reject_reason)
-                        ctx.logger.log(
-                            "system",
-                            "validation_rule_event",
-                            "WeakValidationRulesError",
-                            reject_reason,
-                            data={"rule": rules_to_review or None, "passed": False, "detail": reject_reason, "tag": "weak_rules"},
-                        )
-                        old = active_node.status
-                        active_node.set_status("failed")
-                        self._log_plan_event(
-                            ctx, "status", f"{active_node.id} -> failed (weak_rules)", reject_reason,
-                            node_id=active_node.id, **{"from": old, "to": "failed"}, tag="weak_rules", error=reject_reason,
-                        )
-                        force_rewrite_node = active_node.id
+                        rej_count = weak_rule_rejections.get(active_node.id, 0) + 1
+                        weak_rule_rejections[active_node.id] = rej_count
+                        if rej_count > max_weak_rule_rejections:
+                            reviewed_rule_nodes.add(active_node.id)
+                            force_rewrite_node = None
+                            active_node.validation_rules = []
+                            if active_node.status == "failed":
+                                active_node.set_status("in_progress")
+                            bypass_msg = (
+                                f"Ліміт відхилень правил ({max_weak_rule_rejections}) для {active_node.id} вичерпано — "
+                                "переходь до реалізації та перевірки файлу з чистого аркуша."
+                            )
+                            report = bypass_msg
+                            if bypass_msg not in ctx.hints:
+                                ctx.hints.append(bypass_msg)
+                            self._log_plan_event(
+                                ctx, "weak_rules_bypassed", f"{active_node.id} -> clean slate", bypass_msg,
+                                node_id=active_node.id, rejections=rej_count,
+                            )
+                        else:
+                            if rej_count == max_weak_rule_rejections:
+                                reject_reason = (
+                                    f"WeakValidationRulesError ({review_reason}): згенеруй нові validation_rules "
+                                    f"з чистого аркуша через rewrite_node для {active_node.id} (конкретні #id або click_equals)"
+                                )
+                            ctx.metrics.inc("rules_rejected", max(1, len(rules_to_review)))
+                            report = reject_reason
+                            if reject_reason not in ctx.hints:
+                                ctx.hints.append(reject_reason)
+                            ctx.logger.log(
+                                "system",
+                                "validation_rule_event",
+                                "WeakValidationRulesError",
+                                reject_reason,
+                                data={"rule": rules_to_review or None, "passed": False, "detail": reject_reason, "tag": "weak_rules"},
+                            )
+                            old = active_node.status
+                            active_node.set_status("failed")
+                            self._log_plan_event(
+                                ctx, "status", f"{active_node.id} -> failed (weak_rules)", reject_reason,
+                                node_id=active_node.id, **{"from": old, "to": "failed"}, tag="weak_rules", error=reject_reason,
+                            )
+                            force_rewrite_node = active_node.id
                     else:
                         reviewed_rule_nodes.add(active_node.id)
 
@@ -873,6 +1129,8 @@ class Orchestrator:
                     break
                 steps += 1
                 ctx.metrics.inc("steps")
+                if active_node is not None:
+                    node_steps[active_node.id] = node_steps.get(active_node.id, 0) + 1
                 usage = decision.get("usage")
                 if isinstance(usage, dict):
                     p_tok = int(usage.get("prompt", 0) or 0)
@@ -920,6 +1178,10 @@ class Orchestrator:
                         active_node.validation_rules = [ValidationRule.from_dict(r).to_dict() for r in decision["validation_rules"]]
                     if force_rewrite_node == active_node.id:
                         force_rewrite_node = None
+                    auto_subagent_nodes.discard(active_node.id)
+                    node_steps[active_node.id] = 0
+                    ctx.hints[:] = [h for h in ctx.hints if "WeakValidationRulesError" not in h and "Ліміт відхилень правил" not in h]
+                    report = f"Вузол {active_node.id} переписано. Тепер виконуй його інструментами."
                     active_node.set_status("in_progress")
                     self._log_plan_event(
                         ctx, "rewrite", f"Переписано {active_node.id}", active_node.title,
@@ -932,6 +1194,60 @@ class Orchestrator:
                     continue
 
                 if action == "done":
+                    if force_rewrite_node is not None and active_node is not None and active_node.id == force_rewrite_node:
+                        err_msg = f"ValidationPendingError: викликай rewrite_node для {force_rewrite_node} з оновленими validation_rules"
+                        report = err_msg
+                        ctx.logger.log("task", "tool_error", "done", err_msg, data={"error_type": "ValidationPendingError"})
+                        ctx.history.append({"step": steps, "tool": "done", "ok": False, "report": err_msg})
+                        continue
+                    if admitted.active_rules:
+                        active_ids = ", ".join(str(r.get("rule_id", "")) for r in admitted.active_rules)
+                        prefix = f"{report} | " if report else ""
+                        err_msg = (
+                            f"{prefix}ValidationPendingError: активні правила ({active_ids}), "
+                            "спочатку виправ файл через edit з посиланням на id"
+                        )
+                        report = err_msg
+                        ctx.logger.log("task", "tool_error", "done", err_msg, data={"error_type": "ValidationPendingError"})
+                        ctx.history.append({"step": steps, "tool": "done", "ok": False, "report": err_msg})
+                        if plan_root is not None and active_node is not None:
+                            node_failures[active_node.id] = node_failures.get(active_node.id, 0) + 1
+                            if node_failures[active_node.id] > max_node_retries:
+                                analyze_and_skip(active_node, err_msg)
+                        continue
+                    if validate_path and not ctx.resolve_path(validate_path).exists() and _is_final_remaining_node(active_node):
+                        err_msg = f"ArtifactMissingError: файл '{validate_path}' ще не створено. Спочатку створи його через write."
+                        ctx.metrics.inc("tool_errors")
+                        report = err_msg
+                        ctx.logger.log("task", "tool_error", "done", err_msg, data={"error_type": "ArtifactMissingError"})
+                        ctx.history.append({"step": steps, "tool": "done", "ok": False, "report": err_msg})
+                        if plan_root is not None and active_node is not None:
+                            node_failures[active_node.id] = node_failures.get(active_node.id, 0) + 1
+                            if node_failures[active_node.id] > max_node_retries:
+                                analyze_and_skip(active_node, err_msg)
+                        continue
+                    if validate_path and "check" in ctx.services and ctx.resolve_path(validate_path).exists():
+                        node_rules_done = active_node.validation_rules if (active_node is not None and active_node.validation_rules) else None
+                        if node_rules_done is not None:
+                            check_wrapped = safe_execute(tag="task", logger_getter=lambda *a, **kw: ctx.logger)(
+                                ctx.services["check"]
+                            )
+                            check_res = check_wrapped(path=validate_path, rules=node_rules_done, profile=validate_profile)
+                            if check_res["ok"] and not check_res["result"]["ok"]:
+                                details = check_res["result"]
+                                report = details["summary"]
+                                ctx.metrics.inc("checks_failed")
+                                pending_fixes = list(details.get("failed_rules") or [])
+                                admitted.admit(pending_fixes, step=steps)
+                                ctx.metrics.counters["admitted_rules"] = len(admitted.active_rules)
+                                ctx.history.append({"step": steps, "tool": "done", "ok": False, "report": report})
+                                if plan_root is not None and active_node is not None:
+                                    node_failures[active_node.id] = node_failures.get(active_node.id, 0) + 1
+                                    if node_failures[active_node.id] > max_node_retries:
+                                        analyze_and_skip(active_node, report)
+                                    else:
+                                        active_node.set_status("failed")
+                                continue
                     if plan_root is not None and active_node is not None:
                         old = active_node.status
                         active_node.set_status("done")
@@ -1064,29 +1380,11 @@ class Orchestrator:
                         else {"id": req_node_id, "title": req_node_id, "description": task}
                     )
 
-                    def _sub_runner(sub_ctx: dict[str, Any]) -> dict[str, Any]:
-                        sub_res = self.model_adapter(sub_ctx)
-                        if "status" in sub_res and "result" in sub_res and "files_touched" in sub_res:
-                            return sub_res
-                        usage = sub_res.get("usage") or {}
-                        tok = int(usage.get("total", 0) or 0) or max(1, len(str(sub_res)) // 4)
-                        return {
-                            "status": "done",
-                            "result": str(sub_res.get("summary") or sub_res.get("result") or sub_res),
-                            "files_touched": list(sub_res.get("files_touched") or []),
-                            "next_steps": list(sub_res.get("next_steps") or []),
-                            "tokens_used": tok,
-                            "steps_used": 1,
-                        }
-
                     ctx.metrics.inc("tool_calls")
                     t0 = time.monotonic()
-                    sub_out = ctx.run_subagent(
-                        node=node_dict,
-                        runner=_sub_runner,
-                        sibling_summaries=[],
-                        tool_descriptions={"read": "Read file", "write": "Write file", "edit": "Edit file"},
-                        token_limit=max_tok,
+                    sub_out = _run_subagent_with_loop(
+                        node_dict,
+                        max_tok=max_tok,
                     )
                     elapsed_s = round(time.monotonic() - t0, 2)
                     report = json.dumps(sub_out, ensure_ascii=False)
@@ -1152,6 +1450,7 @@ class Orchestrator:
                 is_html = bool(target_to_check and str(target_to_check).lower().endswith((".html", ".htm")))
                 should_check = bool(
                     target_to_check
+                    and tool_name != "read"
                     and "check" in ctx.services
                     and ctx.resolve_path(target_to_check).exists()
                     and (node_rules is not None or review_rules or is_html)
@@ -1256,7 +1555,20 @@ class Orchestrator:
                     if tool_name == "read" and admitted.active_rules:
                         # Reading the failing file is a preparatory step; keep node active until edit + validation.
                         continue
+                    if (
+                        step_ok
+                        and validate_path
+                        and not ctx.resolve_path(validate_path).exists()
+                        and tool_name not in ("write", "edit")
+                        and _is_final_remaining_node(active_node)
+                    ):
+                        # Preparatory step (e.g. bash curl) succeeded, but required final artifact does not exist yet.
+                        continue
+                    if step_ok and active_node.validation_rules and not should_check:
+                        # Node defines validation_rules that have not been checked against a file yet.
+                        continue
                     if step_ok:
+                        ctx.hints[:] = [h for h in ctx.hints if "WeakValidationRulesError" not in h and "Ліміт відхилень правил" not in h]
                         active_node.set_status("done")
                         self._log_plan_event(
                             ctx, "status", f"{active_node.id} -> done", active_node.title,
@@ -1292,6 +1604,11 @@ class Orchestrator:
                 "completion_tokens": int(snap.get("completion_tokens", 0)),
                 "subagent_tokens": sub_toks,
                 "subagent_calls": int(snap.get("subagent_calls", 0)),
+                "subagent_calls_file": int(snap.get("subagent_calls_file", 0)),
+                "subagent_calls_step": int(snap.get("subagent_calls_step", 0)),
+                "threshold_source": ctx.last_threshold_source or (
+                    "file" if snap.get("subagent_calls_file", 0) else ("step" if snap.get("subagent_calls_step", 0) else "none")
+                ),
                 "nodes_skipped": int(snap.get("nodes_skipped", 0)),
                 "stalls": int(snap.get("stalls", 0)),
                 "breaker": int(snap.get("circuit_open", 0)),
@@ -1340,6 +1657,9 @@ def aggregate_session_summaries(log_path_or_events: str | Path | list[dict[str, 
         "parent_tokens": 0,
         "subagent_tokens": 0,
         "subagent_calls": 0,
+        "subagent_calls_file": 0,
+        "subagent_calls_step": 0,
+        "threshold_source": "none",
         "nodes_skipped": 0,
         "stalls": 0,
         "breaker": 0,
@@ -1365,6 +1685,11 @@ def aggregate_session_summaries(log_path_or_events: str | Path | list[dict[str, 
         agg["parent_tokens"] += int(data.get("parent_tokens", 0) or 0)
         agg["subagent_tokens"] += int(data.get("subagent_tokens", 0) or 0)
         agg["subagent_calls"] += int(data.get("subagent_calls", 0) or 0)
+        agg["subagent_calls_file"] += int(data.get("subagent_calls_file", 0) or 0)
+        agg["subagent_calls_step"] += int(data.get("subagent_calls_step", 0) or 0)
+        tsrc = str(data.get("threshold_source") or "")
+        if tsrc in ("file", "step"):
+            agg["threshold_source"] = tsrc
         agg["nodes_skipped"] += int(data.get("nodes_skipped", 0) or 0)
         agg["stalls"] += int(data.get("stalls", 0) or 0)
         agg["breaker"] += int(data.get("breaker", 0) or 0)

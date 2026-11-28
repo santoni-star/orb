@@ -119,7 +119,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "type": "object",
                 "properties": {
                     "path": {"type": "string"},
-                    "behavioral": {"type": "boolean"},
+                    "behavioral": {"type": "boolean", "description": "ONLY set true for calculator pages with #d and #keys"},
                 },
                 "required": ["path"],
             },
@@ -146,8 +146,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
 _RULE_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
-        "type": {"type": "string", "enum": ["exists", "contains", "equals", "click_equals"]},
-        "target": {"type": "string", "description": "CSS-селектор (#id, .class, tag) або послідовність кліків через кому"},
+        "type": {
+            "type": "string",
+            "enum": ["exists", "contains", "equals", "click_equals"],
+            "description": "Use exists/contains/equals for HTML pages (click_equals is ONLY for #d/#keys calculator)",
+        },
+        "target": {"type": "string", "description": "CSS-селектор (#id, .class, tag, tag#id)"},
         "expected": {"type": "string"},
     },
     "required": ["type", "target"],
@@ -223,8 +227,10 @@ class OpenAICompatibleAdapter:
         self._last_tool_call_id: str | None = None
         self._last_tool_name: str | None = None
         self._last_tool_args: dict[str, Any] = {}
+        self._last_assistant_content: str | None = None
         self._messages: list[dict[str, Any]] = []
         self._progress: list[str] = []
+        self._sub_adapters: dict[str, "OpenAICompatibleAdapter"] = {}
 
     def reset_turn(self, task: str) -> None:
         system_prompt = (
@@ -239,7 +245,9 @@ class OpenAICompatibleAdapter:
         self._last_tool_call_id = None
         self._last_tool_name = None
         self._last_tool_args = {}
+        self._last_assistant_content = None
         self._progress = []
+        self._sub_adapters = {}
 
     MAX_TOOL_RESULT_CHARS = 1200
     MAX_TOOL_DESC_CHARS = 120
@@ -292,6 +300,22 @@ class OpenAICompatibleAdapter:
             })
             self._last_tool_call_id = None
             self._collapse_previous_tool_turns()
+        elif self._last_assistant_content is not None or ctx.get("report"):
+            if self._last_assistant_content is not None:
+                self._messages.append({"role": "assistant", "content": self._last_assistant_content})
+                self._last_assistant_content = None
+            report = str(ctx.get("report", "") or "Продовжуй виконання поточного вузла інструментами.")
+            hints = ctx.get("hints") or []
+            plan_note = ""
+            if ctx.get("plan") and ctx["plan"].get("current"):
+                c = ctx["plan"]["current"]
+                plan_note = f"\n[Поточний вузол: {c.get('id')} ({c.get('status')}) — {c.get('title')}]"
+            fixes = ctx.get("потрібно виправити") or []
+            if fixes:
+                fix_lines = "\n".join(f"- {f.get('fix_instruction', '')}" for f in fixes[:6])
+                plan_note += f"\n[Потрібно виправити]\n{fix_lines}"
+            user_note = (report if not hints else f"{report}\nHints: {'; '.join(hints)}") + plan_note
+            self._messages.append({"role": "user", "content": user_note})
 
         available = set(ctx.get("tools", []))
         tools = [t for t in TOOL_SCHEMAS if t["function"]["name"] in available]
@@ -395,6 +419,7 @@ class OpenAICompatibleAdapter:
             elif content:
                 res["thinking"] = content
             return res
+        self._last_assistant_content = content or "Задачу завершено."
         res = {"action": "done", "summary": content or "Задачу завершено.", "usage": usage}
         if thinking:
             res["thinking"] = thinking
@@ -472,8 +497,8 @@ class OpenAICompatibleAdapter:
             ensure_ascii=False,
         )
         text, usage = self._one_shot(
-            'Відповідай лише JSON: {"accept": true|false, "reason": "..."}. accept=true тільки якщо ці правила '
-            "реально відсікають невалідний HTML (а не проходять на будь-якому файлі).",
+            'Відповідай лише JSON: {"accept": true|false, "reason": "..."}. accept=true якщо правила перевіряють '
+            "конкретні функціональні елементи (#id, текст, click_equals) і не є порожніми або тривіальними (лише body/html).",
             user,
         )
         accept = True
@@ -488,12 +513,51 @@ class OpenAICompatibleAdapter:
             accept = not text.lower().lstrip().startswith(("ні", "no", "false"))
         return {"action": "done", "accept": accept, "reason": reason, "usage": usage}
 
+    def _call_subagent(self, ctx: dict[str, Any]) -> dict[str, Any]:
+        node = ctx.get("node") or {}
+        sub_key = str(ctx.get("sub_session_id") or node.get("id") or "sub")
+        sub_adapter = self._sub_adapters.get(sub_key)
+        if sub_adapter is None:
+            sub_adapter = OpenAICompatibleAdapter(self.config)
+            self._sub_adapters[sub_key] = sub_adapter
+            task_text = (
+                f"Subagent завдання [{node.get('id', '')}]: {node.get('title', '')}\n"
+                f"{node.get('description', '')}\n"
+                f"Контекст: {json.dumps(ctx.get('parent_context') or [], ensure_ascii=False)}"
+            )
+            sub_ctx = {
+                "task": task_text,
+                "step": int(ctx.get("step", 0) or 0),
+                "max_steps": int(ctx.get("max_steps", 4) or 4),
+                "tools": list(ctx.get("tools") or []),
+                "tool_schemas": {},
+                "allow": [],
+                "report": "",
+                "hints": [],
+                "history": [],
+            }
+        else:
+            sub_ctx = {
+                "task": "",
+                "step": int(ctx.get("step", 0) or 0),
+                "max_steps": int(ctx.get("max_steps", 4) or 4),
+                "tools": list(ctx.get("tools") or []),
+                "tool_schemas": {},
+                "allow": [],
+                "report": str(ctx.get("report", "")),
+                "hints": [],
+                "history": [],
+            }
+        return sub_adapter.parse_response(sub_adapter._post(sub_adapter.build_payload(sub_ctx)))
+
     def __call__(self, ctx: dict[str, Any]) -> dict[str, Any]:
         if not self.config.api_key:
             raise RuntimeError("Не задано API ключ для OpenAI-сумісного провайдера.")
         request = ctx.get("action_request")
         if request in ("node_analysis", "review_validation_rules"):
             return self._handle_action_request(request, ctx)
+        if "node" in ctx and "parent_context" in ctx and "plan" not in ctx:
+            return self._call_subagent(ctx)
         return self.parse_response(self._post(self.build_payload(ctx)))
 
 

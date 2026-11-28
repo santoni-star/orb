@@ -63,6 +63,7 @@ class SubagentPlugin:
             sibling_summaries: list[str] | None = None,
             tool_descriptions: dict[str, str] | None = None,
             token_limit: int = SUBAGENT_TOKEN_LIMIT,
+            threshold_source: str | None = None,
         ) -> dict[str, Any]:
             with self._semaphore:
                 with self._lock:
@@ -70,6 +71,12 @@ class SubagentPlugin:
                     sub_id = f"sub_{self._counter}"
 
                 ctx.metrics.inc("subagent_calls")
+                if threshold_source == "file":
+                    ctx.metrics.inc("subagent_calls_file")
+                    ctx.last_threshold_source = "file"
+                elif threshold_source == "step":
+                    ctx.metrics.inc("subagent_calls_step")
+                    ctx.last_threshold_source = "step"
                 merged_siblings = list(sibling_summaries or [])
                 for analysis in getattr(ctx, "node_analyses", []) or []:
                     if analysis not in merged_siblings:
@@ -113,12 +120,15 @@ class SubagentPlugin:
                 else:
                     ctx.metrics.inc("subagent_within_limit")
 
+                cal_data: dict[str, Any] = {"sub_id": sub_id, "steps": steps_used, "tokens": used_tokens}
+                if threshold_source is not None:
+                    cal_data["threshold_source"] = threshold_source
                 ctx.logger.log(
                     "task",
                     "subagent_calibration",
                     f"subagent {sub_id} ({validated['status']})",
                     f"steps={steps_used}, tokens={used_tokens}/{token_limit}",
-                    data={"sub_id": sub_id, "steps": steps_used, "tokens": used_tokens},
+                    data=cal_data,
                 )
                 return validated
 

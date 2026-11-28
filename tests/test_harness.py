@@ -1503,6 +1503,8 @@ class TestSubagentDelegationAndForcedRewrite(unittest.TestCase):
                         "title": "StrongRoot",
                         "validation_rules": [{"type": "exists", "target": "#ok", "expected": "true"}],
                     }
+                self.assertNotIn("WeakValidationRulesError", p.get("report", ""))
+                self.assertFalse(any("WeakValidationRulesError" in h for h in p.get("hints", [])))
                 return {"action": "tool_call", "tool": "write", "args": {"path": "a.html", "content": "<div id='ok'>1</div>"}}
 
             res = Orchestrator(h, adapter, max_steps=6).run(
@@ -1525,6 +1527,273 @@ class TestSubagentDelegationAndForcedRewrite(unittest.TestCase):
             self.assertEqual(len(lines), 8)
             self.assertIn("subagent_calls=2", lines[7])
             self.assertIn("skipped=1", lines[7])
+
+
+class TestLiveHardeningFixes(unittest.TestCase):
+    def test_done_and_bash_cannot_close_node_without_validate_path_artifact(self) -> None:
+        from plan_tree import PlanNode
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = PlanNode(
+                id="root",
+                title="Root",
+                status="in_progress",
+                children=[PlanNode(id="w1", title="Weather", validation_rules=[{"type": "exists", "target": "#w", "expected": "true"}])],
+            )
+            ctx = Context(
+                workdir=Path(tmp),
+                allowlist=["wttr.in"],
+                mcp_servers={},
+                command_runner=lambda _c: "Berlin: +5C",
+            )
+            h = Harness(ctx)
+            step = {"n": 0}
+            reports: list[str] = []
+
+            def adapter(p: dict) -> dict:
+                step["n"] += 1
+                reports.append(p.get("report", ""))
+                if step["n"] == 1:
+                    # `curl -s` must parse wttr.in (not `-s`), and bash must NOT close w1 before weather.html exists
+                    return {"action": "tool_call", "tool": "bash", "args": {"cmd": 'curl -s "https://wttr.in/Berlin?format=3"'}}
+                if step["n"] == 2:
+                    # Premature `done` without creating weather.html must be rejected
+                    return {"action": "done", "summary": "done early"}
+                return {"action": "tool_call", "tool": "write", "args": {"path": "weather.html", "content": "<div id='w'>Berlin: +5C</div>"}}
+
+            res = Orchestrator(h, adapter, max_steps=6).run(
+                "weather", plugins_dir=PLUGINS_DIR, plan_root=root, validate_path="weather.html"
+            )
+            self.assertEqual(res["status"], "done")
+            self.assertTrue((Path(tmp) / "weather.html").exists())
+            self.assertTrue(any("ArtifactMissingError" in r for r in reports))
+
+    def test_weak_rules_bypass_after_two_rejections_stops_rewrite_loop(self) -> None:
+        from plan_tree import PlanNode
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = PlanNode(
+                id="root",
+                title="Root",
+                status="in_progress",
+                children=[PlanNode(id="n1", title="Task", validation_rules=[{"type": "exists", "target": "#a", "expected": "true"}])],
+            )
+            ctx = Context(workdir=Path(tmp), mcp_servers={})
+            h = Harness(ctx)
+
+            def adapter(p: dict) -> dict:
+                if p.get("action_request") == "review_validation_rules":
+                    return {"accept": False, "reason": "занадто просте"}
+                cur = (p.get("plan") or {}).get("current") or {}
+                if cur.get("status") == "failed":
+                    return {
+                        "action": "rewrite",
+                        "title": "Task",
+                        "validation_rules": [{"type": "exists", "target": "#a", "expected": "true"}],
+                    }
+                return {"action": "tool_call", "tool": "write", "args": {"path": "todo.html", "content": "<h1 id='a'>Todo</h1>"}}
+
+            res = Orchestrator(h, adapter, max_steps=8).run(
+                "todo", plugins_dir=PLUGINS_DIR, plan_root=root, validate_path="todo.html", review_rules=True
+            )
+            self.assertEqual(res["status"], "done")
+            self.assertTrue((Path(tmp) / "todo.html").exists())
+            self.assertLessEqual(res["metrics"]["rules_rejected"], 2)
+
+    def test_run_subagent_executes_multi_step_tool_calls_without_mutating_parent(self) -> None:
+        from plan_tree import PlanNode
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = PlanNode(
+                id="root",
+                title="Finance",
+                status="in_progress",
+                children=[PlanNode(id="n_chart", title="Chart", description="Create chart.js")],
+            )
+            ctx = Context(workdir=Path(tmp), mcp_servers={})
+            h = Harness(ctx)
+            parent_step = {"n": 0}
+            seen_report = {"val": ""}
+
+            def adapter(p: dict) -> dict:
+                if "node" in p and "parent_context" in p and "plan" not in p:
+                    if p.get("step", 0) == 0:
+                        return {"action": "tool_call", "tool": "write", "args": {"path": "chart.js", "content": "function drawChart(){}"}}
+                    return {"action": "done", "summary": "chart.js created"}
+                parent_step["n"] += 1
+                if parent_step["n"] == 1:
+                    return {"action": "tool_call", "tool": "run_subagent", "args": {"node_id": "n_chart", "max_tokens": 5000}}
+                seen_report["val"] = p["report"]
+                return {"action": "done", "summary": "all done"}
+
+            res = Orchestrator(h, adapter, max_steps=4).run("finance", plugins_dir=PLUGINS_DIR, plan_root=root)
+            self.assertEqual(res["status"], "done")
+            self.assertTrue((Path(tmp) / "chart.js").exists())
+            self.assertIn("chart.js", seen_report["val"])
+
+    def test_rule_validator_supports_compound_selectors_and_script_contains(self) -> None:
+        from validators import RuleValidator
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "todo.html"
+            p.write_text(
+                "<html><head><style>.box{display:flex}</style></head>"
+                "<body><div class='wrap'><input id='todo-input'><button id='add-btn'>Add</button></div>"
+                "<script>btn.addEventListener('click', () => localStorage.setItem('k','1'));</script></body></html>",
+                encoding="utf-8",
+            )
+            rv = RuleValidator(
+                p,
+                [
+                    {"type": "exists", "target": "input#todo-input"},
+                    {"type": "exists", "target": "div.wrap button#add-btn"},
+                    {"type": "contains", "target": "script", "expected": "addEventListener"},
+                    {"type": "contains", "target": "style", "expected": "flex"},
+                ],
+            )
+            ok, results = rv.validate()
+            self.assertTrue(ok, results)
+
+
+class TestFileThresholdSubagents(unittest.TestCase):
+    def test_node_with_three_files_spawns_three_subagents(self) -> None:
+        from harness import extract_node_files
+        from plan_tree import PlanNode
+
+        files = extract_node_files("Створи модулі index.html, style.css та app.js для дашборду")
+        self.assertEqual(files, ["index.html", "style.css", "app.js"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "three.jsonl"
+            root = PlanNode(
+                id="root",
+                title="Побудувати сайт",
+                description="Окремі незалежні файли: index.html, style.css та app.js",
+                status="in_progress",
+            )
+            ctx = Context(workdir=Path(tmp), mcp_servers={}, logger=JsonlLogger(log))
+            h = Harness(ctx)
+            dispatched: list[str] = []
+
+            def adapter(p: dict) -> dict:
+                if "node" in p and "parent_context" in p and "plan" not in p:
+                    target_title = p["node"]["title"]
+                    dispatched.append(target_title)
+                    return {
+                        "status": "done",
+                        "result": f"{target_title} ready",
+                        "files_touched": [target_title],
+                        "tokens_used": 250,
+                    }
+                return {"action": "done", "summary": "unexpected parent call"}
+
+            res = Orchestrator(h, adapter, max_steps=4).run("site", plugins_dir=PLUGINS_DIR, plan_root=root)
+            self.assertEqual(res["status"], "done")
+            self.assertEqual(dispatched, ["index.html", "style.css", "app.js"])
+            self.assertEqual(res["metrics"]["subagent_calls"], 3)
+            self.assertEqual(res["metrics"]["subagent_calls_file"], 3)
+            self.assertEqual(res["metrics"].get("subagent_calls_step", 0), 0)
+            events = JsonlLogger.read_migrated(log)
+            summary = [e for e in events if e["kind"] == "session_summary"][-1]["data"]
+            self.assertEqual(summary["threshold_source"], "file")
+
+    def test_node_with_one_file_does_not_spawn_subagent(self) -> None:
+        from plan_tree import PlanNode
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = PlanNode(
+                id="root",
+                title="Оновити app.py",
+                description="Працюємо лише над файлом app.py без інших модулів",
+                status="in_progress",
+                validation_rules=[{"type": "contains", "target": "", "expected": "READY"}],
+            )
+            ctx = Context(workdir=Path(tmp), mcp_servers={})
+            h = Harness(ctx)
+            step = {"n": 0}
+
+            def adapter(p: dict) -> dict:
+                self.assertFalse("node" in p and "parent_context" in p and "plan" not in p)
+                step["n"] += 1
+                if step["n"] < 6:
+                    return {"action": "tool_call", "tool": "read", "args": {"path": f"app.py"}}
+                return {"action": "tool_call", "tool": "write", "args": {"path": "app.py", "content": "READY = True"}}
+
+            res = Orchestrator(h, adapter, max_steps=8, stall_threshold=10, duplicate_threshold=10, circuit_threshold=10).run(
+                "single-file", plugins_dir=PLUGINS_DIR, plan_root=root, max_node_retries=10
+            )
+            self.assertEqual(res["status"], "done")
+            self.assertEqual(res["metrics"].get("subagent_calls", 0), 0)
+
+    def test_node_without_files_falls_back_to_step_threshold(self) -> None:
+        from plan_tree import PlanNode
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "step_fb.jsonl"
+            root = PlanNode(
+                id="root",
+                title="Оптимізувати алгоритм",
+                description="Чистий рефакторинг логіки в пам'яті без файлів на диску",
+                status="in_progress",
+            )
+            ctx = Context(workdir=Path(tmp), mcp_servers={}, logger=JsonlLogger(log))
+            h = Harness(ctx)
+            step = {"n": 0}
+
+            def adapter(p: dict) -> dict:
+                if "node" in p and "parent_context" in p and "plan" not in p:
+                    return {
+                        "status": "done",
+                        "result": "algorithm refactored",
+                        "files_touched": [],
+                        "tokens_used": 300,
+                    }
+                step["n"] += 1
+                # Run preparatory reads for 5 steps until fallback threshold fires
+                return {"action": "tool_call", "tool": "read", "args": {"path": f"missing_{step['n']}"}}
+
+            res = Orchestrator(h, adapter, max_steps=8, stall_threshold=10, duplicate_threshold=10, circuit_threshold=10).run(
+                "algo", plugins_dir=PLUGINS_DIR, plan_root=root, max_node_retries=10
+            )
+            self.assertEqual(res["status"], "done")
+            self.assertEqual(res["metrics"]["subagent_calls"], 1)
+            self.assertEqual(res["metrics"]["subagent_calls_step"], 1)
+            self.assertEqual(res["metrics"].get("subagent_calls_file", 0), 0)
+            events = JsonlLogger.read_migrated(log)
+            summary = [e for e in events if e["kind"] == "session_summary"][-1]["data"]
+            self.assertEqual(summary["threshold_source"], "step")
+
+    def test_stat_line_8_shows_threshold_source_file_vs_step(self) -> None:
+        from tui import format_stat_lines
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log_file = Path(tmp) / "f.jsonl"
+            ctx = Context(workdir=Path(tmp), mcp_servers={}, logger=JsonlLogger(log_file))
+            h = Harness(ctx)
+            h.load_plugins(PLUGINS_DIR)
+            ctx.run_subagent(
+                {"id": "n1", "title": "f1", "description": "d"},
+                lambda _c: {"status": "done", "result": "ok", "files_touched": ["a.py"]},
+                threshold_source="file",
+            )
+            h.teardown()
+            lines_file = format_stat_lines(log_file, ctx.metrics.snapshot(), last_elapsed_s=0.4)
+            self.assertIn("file=1/step=0", lines_file[7])
+            self.assertIn("threshold_source=file", lines_file[7])
+
+            log_step = Path(tmp) / "s.jsonl"
+            ctx2 = Context(workdir=Path(tmp), mcp_servers={}, logger=JsonlLogger(log_step))
+            h2 = Harness(ctx2)
+            h2.load_plugins(PLUGINS_DIR)
+            ctx2.run_subagent(
+                {"id": "n2", "title": "algo", "description": "d"},
+                lambda _c: {"status": "done", "result": "ok", "files_touched": []},
+                threshold_source="step",
+            )
+            h2.teardown()
+            lines_step = format_stat_lines(log_step, ctx2.metrics.snapshot(), last_elapsed_s=0.4)
+            self.assertIn("file=0/step=1", lines_step[7])
+            self.assertIn("threshold_source=step", lines_step[7])
 
 
 if __name__ == "__main__":
