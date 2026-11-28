@@ -25,9 +25,10 @@
 ## Залежності між модулями (хто кого імпортує)
 
 - `adapter` -> — (stdlib only)
+- `adaptive_steps` -> `plan_tree`
 - `env_probe` -> — (stdlib only)
 - `errors` -> — (stdlib only)
-- `harness` -> `env_probe`, `errors`, `locks`, `plan_tree`, `task_spec`
+- `harness` -> `adaptive_steps`, `env_probe`, `errors`, `locks`, `plan_tree`, `task_spec`
 - `locks` -> `errors`
 - `orb` -> `adapter`, `harness`, `system_map`, `task_spec`, `tui`, `web_ui`
 - `plan_tree` -> — (stdlib only)

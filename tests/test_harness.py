@@ -948,7 +948,7 @@ class TestStatAndSummaryStage4_5(unittest.TestCase):
                 "calc", plugins_dir=PLUGINS_DIR, validate_path="index.html", validate_profile="calculator"
             )
             lines = format_stat_lines(log, ctx.metrics.snapshot(), last_elapsed_s=1.2)
-            self.assertEqual(len(lines), 10)
+            self.assertEqual(len(lines), 14)
             self.assertIn("Задача", lines[0])
             self.assertIn("Субагенти", lines[1])
             self.assertIn("Плагіни", lines[2])
@@ -1252,7 +1252,7 @@ class TestSelfCorrectionStage(unittest.TestCase):
             self.assertGreaterEqual(agg["blind_writes"], 1)
             self.assertEqual(agg["node_analyses"], 1)
             stat = format_stat_lines(log, ctx.metrics.snapshot(), last_elapsed_s=0.5)
-            self.assertEqual(len(stat), 10)
+            self.assertEqual(len(stat), 14)
             self.assertIn("blind_writes=", stat[5])
             self.assertIn("node_analyses=1", stat[5])
 
@@ -1524,7 +1524,7 @@ class TestSubagentDelegationAndForcedRewrite(unittest.TestCase):
             ctx.metrics.inc("nodes_skipped", 1)
             h.teardown()
             lines = format_stat_lines(log, ctx.metrics.snapshot(), last_elapsed_s=1.0)
-            self.assertEqual(len(lines), 10)
+            self.assertEqual(len(lines), 14)
             self.assertIn("subagent_calls=2", lines[7])
             self.assertIn("skipped=1", lines[7])
 
@@ -2122,7 +2122,7 @@ acceptance:
             res = Orchestrator(h, adapter, max_steps=5).run(spec, plugins_dir=PLUGINS_DIR, scripts_index_path=idx_path)
             self.assertEqual(res["status"], "done")
             lines = format_stat_lines(log, res["metrics"], last_elapsed_s=0.3)
-            self.assertEqual(len(lines), 10)
+            self.assertEqual(len(lines), 14)
             self.assertIn("spec_used=True", lines[9])
             self.assertIn("run_verified=True", lines[9])
             self.assertIn("scripts_reused=False", lines[9])
@@ -2288,6 +2288,115 @@ class TestEnvProbeSystemMapAndBackground(unittest.TestCase):
                             os.kill(started_pid["pid"], 9)
                         except OSError:
                             pass
+
+
+class TestAdaptiveSteps(unittest.TestCase):
+    def test_limit_raises_with_unclosed_nodes_up_to_cap_24(self) -> None:
+        from adaptive_steps import AdaptiveStepBudget
+        from plan_tree import PlanNode
+        from tui import format_step_status
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "adapt.jsonl"
+            root = PlanNode(
+                id="root",
+                title="Root",
+                status="in_progress",
+                children=[
+                    PlanNode(
+                        id="m1",
+                        title="Mod1",
+                        children=[
+                            PlanNode(id="f1", title="fn1"),
+                            PlanNode(id="f2", title="fn2"),
+                            PlanNode(id="f3", title="fn3"),
+                        ],
+                    ),
+                ],
+            )
+            ctx = Context(workdir=Path(tmp), mcp_servers={}, logger=JsonlLogger(log))
+            h = Harness(ctx)
+            step = {"n": 0}
+
+            def adapter(_p: dict) -> dict:
+                step["n"] += 1
+                return {"action": "tool_call", "tool": "write", "args": {"path": f"f{step['n']}.py", "content": f"x = {step['n']}"}}
+
+            res = Orchestrator(h, adapter, max_steps=2).run("adaptive", plugins_dir=PLUGINS_DIR, plan_root=root)
+            self.assertEqual(res["status"], "done")
+            self.assertEqual(res["metrics"]["step_limit_initial"], 2)
+            self.assertEqual(res["metrics"]["step_limit_final"], 8)
+            self.assertEqual(res["metrics"]["step_limit_raised_count"], 1)
+
+            # Verify max cap = 24
+            cap_budget = AdaptiveStepBudget(initial_limit=20)
+            ev1 = cap_budget.maybe_raise(root, True, 0, 0)
+            self.assertIsNotNone(ev1)
+            self.assertEqual(cap_budget.current_limit, 24)
+            self.assertIsNone(cap_budget.maybe_raise(root, True, 0, 0))
+
+            events = JsonlLogger.read_migrated(log)
+            raised_evs = [e for e in events if e["kind"] == "step_limit_raised"]
+            self.assertEqual(len(raised_evs), 1)
+            self.assertIn("незакриті вузли", raised_evs[0]["detail"])
+            summary = [e for e in events if e["kind"] == "session_summary"][-1]["data"]
+            self.assertEqual(summary["step_limit_initial"], 2)
+            self.assertEqual(summary["step_limit_final"], 8)
+            self.assertEqual(summary["step_limit_raised_count"], 1)
+
+            # TUI helper formats remaining steps & +6 badge
+            status_text = format_step_status(4, 12, raised_delta=6)
+            self.assertIn("кроки: 4/12", status_text)
+            self.assertIn("ліміт +6", status_text)
+
+    def test_limit_does_not_raise_on_empty_tree(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "empty.jsonl"
+            ctx = Context(workdir=Path(tmp), mcp_servers={}, logger=JsonlLogger(log))
+            h = Harness(ctx)
+            res = Orchestrator(
+                h,
+                lambda _p: {"action": "tool_call", "tool": "read", "args": {"path": "missing.txt"}},
+                max_steps=2,
+            ).run("empty-tree", plugins_dir=PLUGINS_DIR)
+            self.assertEqual(res["status"], "budget")
+            self.assertEqual(res["metrics"]["step_limit_initial"], 2)
+            self.assertEqual(res["metrics"]["step_limit_final"], 2)
+            self.assertEqual(res["metrics"]["step_limit_raised_count"], 0)
+            events = JsonlLogger.read_migrated(log)
+            self.assertFalse(any(e["kind"] == "step_limit_raised" for e in events))
+
+    def test_stat_line_14_shows_adaptive_step_limit_fields(self) -> None:
+        from plan_tree import PlanNode
+        from tui import format_stat_lines
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "s14.jsonl"
+            root = PlanNode(
+                id="root",
+                title="Root",
+                status="in_progress",
+                children=[
+                    PlanNode(id="m1", title="Mod1", children=[PlanNode(id="f1", title="fn1"), PlanNode(id="f2", title="fn2")]),
+                ],
+            )
+            ctx = Context(workdir=Path(tmp), mcp_servers={}, logger=JsonlLogger(log))
+            h = Harness(ctx)
+            step = {"n": 0}
+
+            def adapter(_p: dict) -> dict:
+                step["n"] += 1
+                if step["n"] == 1:
+                    return {"action": "tool_call", "tool": "write", "args": {"path": "f1.py", "content": "a = 1"}}
+                return {"action": "tool_call", "tool": "write", "args": {"path": "f2.py", "content": "b = 2"}}
+
+            res = Orchestrator(h, adapter, max_steps=1).run("s14", plugins_dir=PLUGINS_DIR, plan_root=root)
+            self.assertEqual(res["status"], "done")
+            lines = format_stat_lines(log, res["metrics"], last_elapsed_s=0.2)
+            self.assertEqual(len(lines), 14)
+            self.assertIn("step_limit_initial=1", lines[13])
+            self.assertIn("step_limit_final=7", lines[13])
+            self.assertIn("step_limit_raised_count=1", lines[13])
 
 
 if __name__ == "__main__":

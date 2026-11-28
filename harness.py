@@ -35,6 +35,7 @@ from locks import FileLockManager
 from plan_tree import PlanMigrator, PlanNode, VALID_STATUSES
 from task_spec import ArtifactType, TaskSpec, parse_task_spec
 from env_probe import format_env_block, run_env_probe
+from adaptive_steps import AdaptiveStepBudget
 
 
 LOG_VERSION = 1
@@ -788,7 +789,7 @@ class Orchestrator:
         payload: dict[str, Any] = {
             "task": task,
             "step": step,
-            "max_steps": self.max_steps,
+            "max_steps": ctx.metrics.get("step_limit_final", self.max_steps),
             "tools": sorted(ctx.services.keys()),
             "tool_schemas": dict(ctx.tool_schemas),
             "allow": list(ctx.allowlist),
@@ -850,6 +851,8 @@ class Orchestrator:
         scripts_index_path: str | Path | None = None,
     ) -> dict[str, Any]:
         ctx = self.harness.ctx
+        budget = AdaptiveStepBudget(initial_limit=self.max_steps)
+        grew_via_add_children = False
         parsed_spec: TaskSpec | None = None
         if isinstance(task, (TaskSpec, Path)):
             parsed_spec = parse_task_spec(task)
@@ -1295,16 +1298,35 @@ class Orchestrator:
                                 self._promote_done_ancestors(plan_root, active_node.id, ctx)
                                 continue
 
-                if steps >= self.max_steps:
-                    status = "budget"
-                    ctx.metrics.inc("budget_exhausted")
-                    ctx.logger.log(
-                        "system",
-                        "budget",
-                        "BUDGET_EXHAUSTED",
-                        f"Ліміт кроків моделі: {self.max_steps}.",
+                if steps >= budget.current_limit:
+                    raised = budget.maybe_raise(
+                        plan_root=plan_root,
+                        grew_via_add_children=grew_via_add_children,
+                        admitted_count=len(admitted.active_rules),
+                        resolved_by_edit=int(ctx.metrics.get("resolved_by_edit", 0)),
                     )
-                    break
+                    if raised is not None:
+                        grew_via_add_children = False
+                        ctx.metrics.counters["step_limit_final"] = budget.current_limit
+                        ctx.metrics.counters["step_limit_raised_count"] = budget.raised_count
+                        ctx.metrics.counters["last_step_delta"] = raised["delta"]
+                        ctx.logger.log(
+                            "system",
+                            "step_limit_raised",
+                            f"Ліміт кроків підвищено ({raised['from']} -> {raised['to']}, ліміт +{raised['delta']})",
+                            raised["reason"],
+                            data=raised,
+                        )
+                    else:
+                        status = "budget"
+                        ctx.metrics.inc("budget_exhausted")
+                        ctx.logger.log(
+                            "system",
+                            "budget",
+                            "BUDGET_EXHAUSTED",
+                            f"Ліміт кроків моделі: {budget.current_limit}.",
+                        )
+                        break
 
                 # Blocking second pass for weak/empty validation_rules before running an execution node
                 if (
@@ -1487,6 +1509,7 @@ class Orchestrator:
 
                 if action == "add_children" and plan_root is not None and active_node is not None:
                     used_add_children = True
+                    grew_via_add_children = True
                     target_parent = (
                         plan_root.find(str(decision["parent_id"]))
                         if decision.get("parent_id")
@@ -2085,6 +2108,9 @@ class Orchestrator:
             ctx.metrics.counters["scripts_reused"] = int(scripts_reused)
             ctx.metrics.counters["env_probed"] = int(env_probed)
             ctx.metrics.counters["background_started"] = int(background_started)
+            ctx.metrics.counters["step_limit_initial"] = budget.initial_limit
+            ctx.metrics.counters["step_limit_final"] = budget.current_limit
+            ctx.metrics.counters["step_limit_raised_count"] = budget.raised_count
             snap = ctx.metrics.snapshot()
             has_failed_rules = (
                 int(snap.get("checks_failed", 0)) > 0
@@ -2119,6 +2145,9 @@ class Orchestrator:
                 "scripts_reused": scripts_reused,
                 "env_probed": env_probed,
                 "background_started": background_started,
+                "step_limit_initial": budget.initial_limit,
+                "step_limit_final": budget.current_limit,
+                "step_limit_raised_count": budget.raised_count,
                 "nodes_skipped": int(snap.get("nodes_skipped", 0)),
                 "stalls": int(snap.get("stalls", 0)),
                 "breaker": int(snap.get("circuit_open", 0)),
@@ -2143,7 +2172,7 @@ class Orchestrator:
         return {
             "status": status,
             "steps": steps,
-            "max_steps": self.max_steps,
+            "max_steps": budget.current_limit,
             "report": report,
             "error": report if status == "error" else "",
             "hints": list(ctx.hints),
@@ -2176,6 +2205,9 @@ def aggregate_session_summaries(log_path_or_events: str | Path | list[dict[str, 
         "scripts_reused": False,
         "env_probed": False,
         "background_started": False,
+        "step_limit_initial": 0,
+        "step_limit_final": 0,
+        "step_limit_raised_count": 0,
         "nodes_skipped": 0,
         "stalls": 0,
         "breaker": 0,
@@ -2214,6 +2246,11 @@ def aggregate_session_summaries(log_path_or_events: str | Path | list[dict[str, 
         agg["scripts_reused"] = agg["scripts_reused"] or bool(data.get("scripts_reused", False))
         agg["env_probed"] = agg["env_probed"] or bool(data.get("env_probed", False))
         agg["background_started"] = agg["background_started"] or bool(data.get("background_started", False))
+        if "step_limit_initial" in data and not agg["step_limit_initial"]:
+            agg["step_limit_initial"] = int(data.get("step_limit_initial", 0) or 0)
+        if "step_limit_final" in data:
+            agg["step_limit_final"] = int(data.get("step_limit_final", 0) or 0)
+        agg["step_limit_raised_count"] += int(data.get("step_limit_raised_count", 0) or 0)
         agg["nodes_skipped"] += int(data.get("nodes_skipped", 0) or 0)
         agg["stalls"] += int(data.get("stalls", 0) or 0)
         agg["breaker"] += int(data.get("breaker", 0) or 0)

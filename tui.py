@@ -310,7 +310,21 @@ def format_stat_lines(
         f"10. Спека    : spec_used={s_used}, run_verified={r_ver}, "
         f"scripts_reused={sc_re}, env_probed={e_pr}, background_started={bg_st}"
     )
-    return [line1, line2, line3, line4, line5, line6, line7, line8, line9, line10]
+    ad_ret = int(metrics.get("adapter_retries", 0))
+    comps = int(metrics.get("compactions", 0))
+    line11 = f"11. Стійкість: adapter_retries={ad_ret}, compactions={comps}"
+    line12 = f"12. Токени   : parent_tokens={agg['parent_tokens']}, subagent_tokens={agg['subagent_tokens']}"
+    chk_ok = int(metrics.get("checks_passed", 0))
+    chk_bad = int(metrics.get("checks_failed", 0))
+    line13 = f"13. Перевірки: checks_passed={chk_ok}, checks_failed={chk_bad}, breaker={agg['breaker']}"
+    lim_init = agg.get("step_limit_initial") if agg.get("sessions") else int(metrics.get("step_limit_initial", 0))
+    lim_fin = agg.get("step_limit_final") if agg.get("sessions") else int(metrics.get("step_limit_final", 0))
+    lim_cnt = agg.get("step_limit_raised_count") if agg.get("sessions") else int(metrics.get("step_limit_raised_count", 0))
+    line14 = (
+        f"14. Ліміт    : step_limit_initial={lim_init}, step_limit_final={lim_fin}, "
+        f"step_limit_raised_count={lim_cnt}"
+    )
+    return [line1, line2, line3, line4, line5, line6, line7, line8, line9, line10, line11, line12, line13, line14]
 
 
 def _term_size() -> tuple[int, int]:
@@ -349,6 +363,15 @@ def _fmt_tokens(n: int) -> str:
     return str(n)
 
 
+def format_step_status(steps: int, limit: int, raised_delta: int = 0) -> str:
+    """Format remaining steps / current limit with optional `ліміт +N` badge."""
+    remaining = max(0, limit - steps)
+    base = f"кроки: {steps}/{limit} (залиш. {remaining})"
+    if raised_delta > 0:
+        return f"{base} [ліміт +{raised_delta}]"
+    return base
+
+
 def draw_bottom_dock(
     cfg: ProviderConfig,
     mode: str,
@@ -359,6 +382,7 @@ def draw_bottom_dock(
     prompt_tokens: int,
     completion_tokens: int,
     est_tokens: int,
+    raised_delta: int = 0,
 ) -> None:
     width, rows = _term_size()
     scroll_bottom = max(4, rows - DOCK_HEIGHT)
@@ -368,7 +392,8 @@ def draw_bottom_dock(
         if (prompt_tokens or completion_tokens)
         else f"~{est_tokens}t"
     )
-    left = f"~  {tok_str} · steps:{steps}/{max_steps} · mode:{mode} · allow:{','.join(allow) or '—'}"
+    step_str = format_step_status(steps, max_steps, raised_delta=raised_delta)
+    left = f"~  {tok_str} · {step_str} · mode:{mode} · allow:{','.join(allow) or '—'}"
     right = f"/ commands · {cfg.model if mode == 'openai' else mode}"
     gap = max(2, width - len(left) - len(right))
     rule = "─" * width
@@ -566,9 +591,12 @@ def print_events(res: dict, verbose: bool, elapsed_s: float = 0.0) -> int:
             )
             continue
 
-        if verbose and kind in ("plugin_load", "teardown", "turn_start", "compact"):
+        if verbose and kind in ("plugin_load", "teardown", "turn_start", "compact", "step_limit_raised"):
             tag_c = FG_AMBER if ev["tag"] == "system" else FG_CYAN
             print(f"  {tag_c}[{ev['tag']}]{RESET} {ev['kind']}: {ev['title']} {FG_MUTED}— {ev.get('detail', '')}{RESET}")
+        elif kind == "step_limit_raised":
+            delta = (ev.get("data") or {}).get("delta", 6)
+            print(f"  {FG_AMBER}↻ ліміт +{delta}{RESET} {FG_MUTED}— {ev.get('title', '')}{RESET}")
 
     if reply:
         print()
@@ -620,6 +648,7 @@ def run_tui() -> None:
     max_steps = 6
     verbose = False
     last_steps = 0
+    last_step_delta = 0
     last_tokens = 0
     last_prompt_tokens = 0
     total_prompt_tokens = 0
@@ -647,6 +676,7 @@ def run_tui() -> None:
                     total_prompt_tokens,
                     total_completion_tokens,
                     last_tokens,
+                    raised_delta=last_step_delta,
                 )
                 _, rows = _term_size()
                 try:
@@ -773,9 +803,11 @@ def run_tui() -> None:
                     spinner.stop()
                     elapsed_total = time.monotonic() - t_start
                     last_steps = res.get("steps", 0)
+                    max_steps = int(res.get("max_steps", max_steps) or max_steps)
                     last_elapsed_s = elapsed_total
                     last_tokens = print_events(res, verbose=verbose, elapsed_s=elapsed_total)
                     metrics = res.get("metrics") or {}
+                    last_step_delta = int(metrics.get("last_step_delta", 0) or 0)
                     session_metrics = dict(metrics)
                     last_prompt_tokens = int(metrics.get("last_prompt_tokens", 0) or 0)
                     total_prompt_tokens += int(metrics.get("prompt_tokens", 0) or 0)
