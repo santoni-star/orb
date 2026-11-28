@@ -143,8 +143,8 @@ HTML_PAGE = r"""<!doctype html>
       <textarea id="task" rows="3">Зроби калькулятор у стилі macOS на одній HTML-сторінці.</textarea>
       <div class="row">
         <div style="flex:1">
-          <label>max_steps</label>
-          <input id="max_steps" type="number" value="6" min="1" max="30"/>
+          <label>max_steps (0 = ∞)</label>
+          <input id="max_steps" type="number" value="24" min="0" max="200"/>
         </div>
         <div style="flex:1">
           <label>allowlist (через кому, * = все)</label>
@@ -243,11 +243,11 @@ $('mode').onchange = () => {
   if (m === 'weather-ok') {
     $('task').value = 'Яка зараз погода в Берліні?';
     $('allow').value = 'wttr.in';
-    $('max_steps').value = '6';
+    $('max_steps').value = '24';
   } else if (m === 'weather-stall') {
     $('task').value = 'Яка зараз погода в Берліні?';
     $('allow').value = '';
-    $('max_steps').value = '6';
+    $('max_steps').value = '24';
   } else if (m === 'budget') {
     $('task').value = 'Зроби калькулятор у стилі macOS на одній HTML-сторінці.';
     $('allow').value = '';
@@ -255,7 +255,7 @@ $('mode').onchange = () => {
   } else {
     $('task').value = 'Зроби калькулятор у стилі macOS на одній HTML-сторінці.';
     $('allow').value = '';
-    $('max_steps').value = '6';
+    $('max_steps').value = '24';
   }
 };
 
@@ -270,7 +270,7 @@ $('run-btn').onclick = async () => {
       body: JSON.stringify({
         mode: $('mode').value,
         task: $('task').value,
-        max_steps: parseInt($('max_steps').value || '6', 10),
+        max_steps: Number.isNaN(parseInt($('max_steps').value, 10)) ? 24 : parseInt($('max_steps').value, 10),
         allow: $('allow').value.split(',').map(s => s.trim()).filter(Boolean),
       }),
     });
@@ -278,7 +278,7 @@ $('run-btn').onclick = async () => {
     const st = $('st-status');
     st.textContent = data.status || 'error';
     st.className = 'status-' + (data.status || '');
-    $('st-steps').textContent = `${data.steps ?? 0}/${data.max_steps ?? 0}`;
+    $('st-steps').textContent = `${data.steps ?? 0}/${(data.max_steps ?? 0) > 0 ? data.max_steps : '∞'}`;
     $('st-events').textContent = String((data.events || []).length);
     $('st-metrics').textContent = JSON.stringify(data.metrics || {});
     for (const ev of (data.events || [])) {
@@ -315,7 +315,7 @@ loadConfig();
 def execute_run(payload: dict) -> dict:
     mode = payload.get("mode", "calc-gap")
     task = payload.get("task", "Зроби калькулятор у стилі macOS на одній HTML-сторінці.")
-    max_steps = int(payload.get("max_steps", 6))
+    max_steps = int(payload.get("max_steps", 24))
     allow = list(payload.get("allow") or [])
     mcp_servers = payload.get("mcp_servers")
 

@@ -2328,11 +2328,11 @@ class TestAdaptiveSteps(unittest.TestCase):
             self.assertEqual(res["metrics"]["step_limit_final"], 8)
             self.assertEqual(res["metrics"]["step_limit_raised_count"], 1)
 
-            # Verify max cap = 24
-            cap_budget = AdaptiveStepBudget(initial_limit=20)
+            # Verify default adaptive cap = 48
+            cap_budget = AdaptiveStepBudget(initial_limit=44)
             ev1 = cap_budget.maybe_raise(root, True, 0, 0)
             self.assertIsNotNone(ev1)
-            self.assertEqual(cap_budget.current_limit, 24)
+            self.assertEqual(cap_budget.current_limit, 48)
             self.assertIsNone(cap_budget.maybe_raise(root, True, 0, 0))
 
             events = JsonlLogger.read_migrated(log)
@@ -2397,6 +2397,33 @@ class TestAdaptiveSteps(unittest.TestCase):
             self.assertIn("step_limit_initial=1", lines[13])
             self.assertIn("step_limit_final=7", lines[13])
             self.assertIn("step_limit_raised_count=1", lines[13])
+
+    def test_default_max_steps_24_and_unlimited_zero_and_tui_steps_command(self) -> None:
+        from tui import format_step_status, match_slash_commands, parse_steps_arg
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = Context(workdir=Path(tmp), mcp_servers={}, logger=JsonlLogger(Path(tmp) / "def24.jsonl"))
+            h = Harness(ctx)
+            default_orch = Orchestrator(h, lambda _p: {"action": "done", "text": "ok"})
+            self.assertEqual(default_orch.max_steps, 24)
+
+            # Unlimited mode (max_steps=0) runs beyond 24 steps until explicit done
+            step = {"n": 0}
+
+            def thirty_step_adapter(_p: dict) -> dict:
+                step["n"] += 1
+                if step["n"] <= 30:
+                    return {"action": "tool_call", "tool": "write", "args": {"path": f"f{step['n']}.py", "content": "x = 1"}}
+                return {"action": "done", "text": "finished 30 steps"}
+
+            res = Orchestrator(h, thirty_step_adapter, max_steps=0).run("unlimited", plugins_dir=PLUGINS_DIR)
+            self.assertEqual(res["status"], "done")
+            self.assertGreater(res["steps"], 24)
+            self.assertEqual(parse_steps_arg("0"), 0)
+            self.assertEqual(parse_steps_arg("inf"), 0)
+            self.assertEqual(parse_steps_arg("24"), 24)
+            self.assertIn("∞", format_step_status(5, 0))
+            self.assertTrue(any(cmd == "/steps" for cmd, _ in match_slash_commands("/st")))
 
 
 class TestSelfUpdate(unittest.TestCase):

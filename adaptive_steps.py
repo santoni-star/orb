@@ -1,4 +1,4 @@
-"""Adaptive step budget controller: extends max_steps by +6 (up to 24) when progress signals are active."""
+"""Adaptive step budget controller: extends max_steps by +6 (up to 48) when progress signals are active."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from plan_tree import PlanNode
 
 
 STEP_LIMIT_INCREMENT = 6
-MAX_ADAPTIVE_STEP_LIMIT = 24
+MAX_ADAPTIVE_STEP_LIMIT = 48
 
 
 def has_unclosed_nodes(plan_root: PlanNode | None) -> bool:
@@ -29,7 +29,7 @@ def has_unclosed_nodes(plan_root: PlanNode | None) -> bool:
 
 @dataclass
 class AdaptiveStepBudget:
-    """Tracks the current step budget and extends it by +6 (cap 24) when active signals justify continuation."""
+    """Tracks the current step budget and extends it by +6 (cap 48) when active signals justify continuation."""
 
     initial_limit: int
     step_increment: int = STEP_LIMIT_INCREMENT
@@ -41,6 +41,11 @@ class AdaptiveStepBudget:
 
     def __post_init__(self) -> None:
         self.current_limit = int(self.initial_limit)
+
+    @property
+    def unlimited(self) -> bool:
+        """Return True when step limit is disabled (initial_limit <= 0)."""
+        return self.initial_limit <= 0
 
     def detect_signals(
         self,
@@ -65,6 +70,8 @@ class AdaptiveStepBudget:
         admitted_count: int,
         resolved_by_edit: int,
     ) -> dict[str, Any] | None:
+        if self.unlimited:
+            return None
         signals = self.detect_signals(
             plan_root=plan_root,
             grew_via_add_children=grew_via_add_children,

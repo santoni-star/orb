@@ -182,7 +182,7 @@ def main() -> None:
 
     run_p = sub.add_parser("run", help="Run a task through ORB")
     run_p.add_argument("task", nargs="+", help="Task prompt")
-    run_p.add_argument("--max-steps", type=int, default=6)
+    run_p.add_argument("--max-steps", type=int, default=24, help="Max steps per run (0 = unlimited, default: 24)")
     run_p.add_argument("--allow", default="*", help="Comma-separated allowed hosts (default: *)")
     run_p.add_argument("--verbose", action="store_true")
 

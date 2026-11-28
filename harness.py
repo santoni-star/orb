@@ -761,7 +761,7 @@ class Orchestrator:
         self,
         harness: Harness,
         model_adapter: Callable[[dict[str, Any]], dict[str, Any]],
-        max_steps: int = 6,
+        max_steps: int = 24,
         stall_threshold: int = 3,
         duplicate_threshold: int = 4,
         circuit_threshold: int = 3,
@@ -1309,7 +1309,7 @@ class Orchestrator:
                                 self._promote_done_ancestors(plan_root, active_node.id, ctx)
                                 continue
 
-                if steps >= budget.current_limit:
+                if not budget.unlimited and steps >= budget.current_limit:
                     raised = budget.maybe_raise(
                         plan_root=plan_root,
                         grew_via_add_children=grew_via_add_children,

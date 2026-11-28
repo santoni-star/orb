@@ -68,6 +68,7 @@ SLASH_COMMANDS: list[tuple[str, str]] = [
     ("/mcp", "показати підключені MCP-сервери"),
     ("/test", "перевірити з'єднання з API (/models)"),
     ("/timeout", "змінити таймаут запиту (/timeout 30)"),
+    ("/steps", "ліміт кроків (/steps 24 або /steps 0 = без ліміту)"),
     ("/allow", "керувати allowlist хостів (/allow * або -)"),
     ("/openai", "перемкнути на OpenAI-сумісний режим"),
     ("/auto", "перемкнути на локальний демо-режим"),
@@ -385,8 +386,21 @@ def _fmt_tokens(n: int) -> str:
     return str(n)
 
 
+def parse_steps_arg(raw: str) -> int:
+    """Parse `/steps` argument: integer >= 1, or 0/'inf'/'unlimited' -> 0 (unlimited)."""
+    token = raw.strip().lower()
+    if token in ("0", "inf", "unlimited", "off", "none", "∞"):
+        return 0
+    val = int(token)
+    if val < 0:
+        raise ValueError("steps must be >= 0")
+    return val
+
+
 def format_step_status(steps: int, limit: int, raised_delta: int = 0) -> str:
-    """Format remaining steps / current limit with optional `ліміт +N` badge."""
+    """Format remaining steps / current limit with optional `ліміт +N` badge (limit <= 0 = unlimited)."""
+    if limit <= 0:
+        return f"кроки: {steps}/∞ (без ліміту)"
     remaining = max(0, limit - steps)
     base = f"кроки: {steps}/{limit} (залиш. {remaining})"
     if raised_delta > 0:
@@ -487,13 +501,14 @@ def render_tool_block(
 
 def print_header(cfg: ProviderConfig, mode: str, allow: list[str], max_steps: int, verbose: bool) -> None:
     key_state = "key:ok" if cfg.api_key else "key:none"
+    limit_label = "∞" if max_steps <= 0 else str(max_steps)
     print(
         f"\n{BOLD}{FG_CYAN}orb{RESET} {FG_MUTED}· harness tui{RESET}  "
         f"[{FG_CYAN}{mode}{RESET}] [{cfg.model} · {key_state}] "
-        f"[allow:{','.join(allow) or '—'}] [max_steps:{max_steps}] [verbose:{'on' if verbose else 'off'}]"
+        f"[allow:{','.join(allow) or '—'}] [max_steps:{limit_label}] [verbose:{'on' if verbose else 'off'}]"
     )
     print(
-        f"{FG_MUTED}Команди: /provider, /mcp, /test, /timeout <сек>, /openai, /auto, /calc, /weather, /stall, /verbose, /web, /help, /quit{RESET}"
+        f"{FG_MUTED}Команди: /provider, /mcp, /test, /timeout <сек>, /steps <n|0>, /openai, /auto, /calc, /weather, /stall, /verbose, /web, /help, /quit{RESET}"
     )
 
 
@@ -667,7 +682,8 @@ def run_tui() -> None:
     cfg = ProviderConfig.load(CONFIG_PATH)
     mode = "openai" if cfg.api_key else "auto"
     allow: list[str] = ["*"]
-    max_steps = 6
+    configured_max_steps = 24
+    max_steps = configured_max_steps
     verbose = False
     last_steps = 0
     last_step_delta = 0
@@ -763,6 +779,21 @@ def run_tui() -> None:
                     except ValueError:
                         print("Приклад: /timeout 30")
                     continue
+                if line == "/steps" or line.startswith("/steps "):
+                    raw = line[6:].strip()
+                    if not raw:
+                        lbl = "∞ (без ліміту)" if configured_max_steps <= 0 else str(configured_max_steps)
+                        print(f"max_steps = {lbl} (приклад: /steps 24 або /steps 0)")
+                        continue
+                    try:
+                        configured_max_steps = parse_steps_arg(raw)
+                        max_steps = configured_max_steps
+                        last_step_delta = 0
+                        lbl = "∞ (без ліміту)" if configured_max_steps <= 0 else str(configured_max_steps)
+                        print(f"max_steps = {lbl}")
+                    except ValueError:
+                        print("Приклад: /steps 24 або /steps 0 (без ліміту)")
+                    continue
                 if line == "/web":
                     _reset_scroll_region()
                     serve(open_browser=True)
@@ -777,13 +808,13 @@ def run_tui() -> None:
                     print(f"{FG_CYAN}Режим: OpenAI-сумісний провайдер ({cfg.model}).{RESET}")
                     continue
                 if line == "/calc":
-                    mode, allow, max_steps = "calc-gap", [], 6
+                    mode, allow, max_steps = "calc-gap", [], configured_max_steps
                     line = "Зроби калькулятор у стилі macOS на одній HTML-сторінці."
                 elif line == "/weather":
-                    mode, allow, max_steps = "weather-ok", ["wttr.in"], 6
+                    mode, allow, max_steps = "weather-ok", ["wttr.in"], configured_max_steps
                     line = "Яка зараз погода в Берліні?"
                 elif line == "/stall":
-                    mode, allow, max_steps = "weather-stall", [], 6
+                    mode, allow, max_steps = "weather-stall", [], configured_max_steps
                     line = "Яка зараз погода в Берліні?"
                 elif line.startswith("/allow"):
                     raw = line[6:].strip()
@@ -814,7 +845,7 @@ def run_tui() -> None:
                     validate_path = "index.html" if is_calc else None
                     validate_profile = "calculator" if is_calc else "general"
 
-                orch = Orchestrator(harness, adapter, max_steps=max_steps)
+                orch = Orchestrator(harness, adapter, max_steps=configured_max_steps)
                 spinner = _HermesSpinner("deliberating...")
                 t_start = time.monotonic()
                 spinner.start()
