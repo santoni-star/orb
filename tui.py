@@ -300,7 +300,12 @@ def format_stat_lines(
         f"8. Делегув.  : subagent_calls={sub_chosen} (file={sub_file}/step={sub_step}), "
         f"threshold_source={t_src}, skipped={skipped}, tree_depth={t_depth}{depth_signal}"
     )
-    return [line1, line2, line3, line4, line5, line6, line7, line8]
+    line9 = f"9. Дерево    : tree_depth={t_depth}{depth_signal}"
+    s_used = bool(agg.get("spec_used") if agg.get("sessions") else metrics.get("spec_used", 0))
+    r_ver = bool(agg.get("run_verified") if agg.get("sessions") else metrics.get("run_verified", 0))
+    sc_re = bool(agg.get("scripts_reused") if agg.get("sessions") else metrics.get("scripts_reused", 0))
+    line10 = f"10. Спека    : spec_used={s_used}, run_verified={r_ver}, scripts_reused={sc_re}"
+    return [line1, line2, line3, line4, line5, line6, line7, line8, line9, line10]
 
 
 def _term_size() -> tuple[int, int]:

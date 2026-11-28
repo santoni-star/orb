@@ -948,7 +948,7 @@ class TestStatAndSummaryStage4_5(unittest.TestCase):
                 "calc", plugins_dir=PLUGINS_DIR, validate_path="index.html", validate_profile="calculator"
             )
             lines = format_stat_lines(log, ctx.metrics.snapshot(), last_elapsed_s=1.2)
-            self.assertEqual(len(lines), 8)
+            self.assertEqual(len(lines), 10)
             self.assertIn("Задача", lines[0])
             self.assertIn("Субагенти", lines[1])
             self.assertIn("Плагіни", lines[2])
@@ -1252,7 +1252,7 @@ class TestSelfCorrectionStage(unittest.TestCase):
             self.assertGreaterEqual(agg["blind_writes"], 1)
             self.assertEqual(agg["node_analyses"], 1)
             stat = format_stat_lines(log, ctx.metrics.snapshot(), last_elapsed_s=0.5)
-            self.assertEqual(len(stat), 8)
+            self.assertEqual(len(stat), 10)
             self.assertIn("blind_writes=", stat[5])
             self.assertIn("node_analyses=1", stat[5])
 
@@ -1524,7 +1524,7 @@ class TestSubagentDelegationAndForcedRewrite(unittest.TestCase):
             ctx.metrics.inc("nodes_skipped", 1)
             h.teardown()
             lines = format_stat_lines(log, ctx.metrics.snapshot(), last_elapsed_s=1.0)
-            self.assertEqual(len(lines), 8)
+            self.assertEqual(len(lines), 10)
             self.assertIn("subagent_calls=2", lines[7])
             self.assertIn("skipped=1", lines[7])
 
@@ -1905,6 +1905,227 @@ class TestTreeDepthAndFunctionSignatures(unittest.TestCase):
             stat2 = format_stat_lines(log2, ctx2.metrics.snapshot(), last_elapsed_s=0.1)
             self.assertIn("tree_depth=2", stat2[7])
             self.assertNotIn("декомпозиція не спрацювала", stat2[7])
+
+
+class TestTaskSpecRunCommandAndPersistentScripts(unittest.TestCase):
+    def test_parse_yaml_task_spec_with_three_artifacts(self) -> None:
+        from task_spec import parse_task_spec
+
+        yaml_text = """
+task: "Збери міні-сайт із трьох файлів"
+artifacts:
+  - target_file: index.html
+  - target_file: app.js
+  - target_file: style.css
+acceptance:
+  - type: exists
+    target: "#app"
+    expected: "true"
+  - type: output_contains
+    expected: "OK"
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            yml_path = Path(tmp) / "spec.yaml"
+            yml_path.write_text(yaml_text, encoding="utf-8")
+            spec = parse_task_spec(yml_path)
+            self.assertTrue(spec.spec_used)
+            self.assertEqual(spec.task, "Збери міні-сайт із трьох файлів")
+            self.assertEqual([a.target_file for a in spec.artifacts], ["index.html", "app.js", "style.css"])
+            self.assertEqual(len(spec.acceptance), 2)
+
+            bad_json = Path(tmp) / "bad.json"
+            bad_json.write_text('{"artifacts": []}', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                parse_task_spec(bad_json)
+
+    def test_wrap_plain_string_into_default_task_spec(self) -> None:
+        from task_spec import parse_task_spec
+
+        spec = parse_task_spec("Створити калькулятор на JS")
+        self.assertFalse(spec.spec_used)
+        self.assertEqual(spec.task, "Створити калькулятор на JS")
+        self.assertEqual(len(spec.artifacts), 1)
+        self.assertEqual(spec.acceptance, [])
+
+    def test_build_root_plannode_from_spec_acceptance_and_artifacts(self) -> None:
+        from harness import build_plan_from_task_spec
+        from task_spec import TaskSpec, parse_task_spec
+
+        spec = parse_task_spec({
+            "task": "Напиши скрипт calc.py і звіт summary.html",
+            "artifacts": [{"target_file": "calc.py"}, {"target_file": "summary.html"}],
+            "acceptance": [
+                {"type": "output_contains", "target": "calc.py", "expected": "42"},
+                {"type": "exists", "target": "#summary", "expected": "true"},
+            ],
+        })
+        root = build_plan_from_task_spec(spec)
+        self.assertEqual(root.title, spec.task)
+        self.assertEqual(len(root.validation_rules), 2)
+        self.assertEqual([c.target_file for c in root.children], ["calc.py", "summary.html"])
+        self.assertEqual(root.children[0].validation_rules[0]["artifact_profile"], "python")
+        self.assertEqual(root.children[1].validation_rules[0]["artifact_profile"], "general")
+
+        empty_art_spec = TaskSpec(task="Проста задача", artifacts=[], acceptance=[])
+        fallback_root = build_plan_from_task_spec(empty_art_spec)
+        self.assertEqual(fallback_root.children, [])
+
+    def test_blocks_write_until_rewrite_node_or_two_step_timeout(self) -> None:
+        from task_spec import parse_task_spec
+
+        spec = parse_task_spec({
+            "task": "Створи файл hello.py",
+            "artifacts": [{"target_file": "hello.py"}],
+            "acceptance": [{"type": "output_contains", "expected": "Hi"}],
+        })
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1) write before rewrite_node is blocked; rewrite_node unblocks write
+            ctx = Context(workdir=Path(tmp), mcp_servers={})
+            h = Harness(ctx)
+            step = {"n": 0}
+            reports: list[str] = []
+
+            def adapter(p: dict) -> dict:
+                step["n"] += 1
+                reports.append(p.get("report", ""))
+                if step["n"] == 1:
+                    return {"action": "tool_call", "tool": "write", "args": {"path": "hello.py", "content": "print('Hi')"}}
+                if step["n"] == 2:
+                    return {"action": "rewrite", "title": "hello.py confirmed"}
+                return {"action": "tool_call", "tool": "write", "args": {"path": "hello.py", "content": "print('Hi')"}}
+
+            res = Orchestrator(h, adapter, max_steps=6).run(spec, plugins_dir=PLUGINS_DIR)
+            self.assertEqual(res["status"], "done")
+            self.assertTrue(any("rewrite_node" in r for r in reports))
+
+        with tempfile.TemporaryDirectory() as tmp2:
+            # 2) 2-step timeout releases blocker on step 3
+            ctx2 = Context(workdir=Path(tmp2), mcp_servers={})
+            h2 = Harness(ctx2)
+            s2 = {"n": 0}
+
+            def stubborn_adapter(p: dict) -> dict:
+                s2["n"] += 1
+                return {"action": "tool_call", "tool": "write", "args": {"path": "hello.py", "content": "print('Hi')"}}
+
+            res2 = Orchestrator(h2, stubborn_adapter, max_steps=5).run(spec, plugins_dir=PLUGINS_DIR)
+            self.assertEqual(res2["status"], "done")
+            self.assertEqual(s2["n"], 3)
+
+    def test_run_command_for_python_with_output_contains_and_fix_instruction(self) -> None:
+        from task_spec import parse_task_spec
+
+        spec = parse_task_spec({
+            "task": "Створи скрипт greet.py",
+            "artifacts": [{"target_file": "greet.py"}],
+            "acceptance": [{"type": "output_contains", "target": "greet.py", "expected": "GREET_OK"}],
+        })
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "py.jsonl"
+            ctx = Context(workdir=Path(tmp), mcp_servers={}, logger=JsonlLogger(log))
+            h = Harness(ctx)
+            step = {"n": 0}
+            seen_fix: list[dict] = []
+
+            def adapter(p: dict) -> dict:
+                step["n"] += 1
+                if step["n"] == 1:
+                    return {"action": "rewrite", "title": "greet.py"}
+                if step["n"] == 2:
+                    return {"action": "tool_call", "tool": "write", "args": {"path": "greet.py", "content": "print('WRONG_OUT')"}}
+                if step["n"] == 3:
+                    seen_fix.extend(p.get("потрібно виправити") or [])
+                    return {"action": "tool_call", "tool": "read", "args": {"path": "greet.py"}}
+                return {
+                    "action": "tool_call",
+                    "tool": "edit",
+                    "args": {"path": "greet.py", "find": "WRONG_OUT", "replace": "output_contains greet.py GREET_OK"},
+                }
+
+            res = Orchestrator(h, adapter, max_steps=6).run(spec, plugins_dir=PLUGINS_DIR)
+            self.assertEqual(res["status"], "done")
+            self.assertTrue(any("WRONG_OUT" in f.get("fix_instruction", "") for f in seen_fix))
+            events = JsonlLogger.read_migrated(log)
+            summary = [e for e in events if e["kind"] == "session_summary"][-1]["data"]
+            self.assertTrue(summary["spec_used"])
+            self.assertTrue(summary["run_verified"])
+
+    def test_persistent_script_reused_on_similar_task_and_capped_at_100(self) -> None:
+        from harness import load_scripts_index, save_successful_script
+
+        with tempfile.TemporaryDirectory() as tmp:
+            idx_path = Path(tmp) / "scripts.jsonl"
+            for i in range(105):
+                save_successful_script(idx_path, f"unrelated old task {i}", [f"f{i}.py"], max_entries=100)
+            self.assertEqual(len(load_scripts_index(idx_path)), 100)
+
+            # Successful run saves task + files
+            ctx1 = Context(workdir=Path(tmp), mcp_servers={})
+            h1 = Harness(ctx1)
+            s1 = {"n": 0}
+
+            def adapter1(_p: dict) -> dict:
+                s1["n"] += 1
+                if s1["n"] == 1:
+                    return {"action": "tool_call", "tool": "write", "args": {"path": "calc.py", "content": "print(1)"}}
+                return {"action": "done", "summary": "ok"}
+
+            res1 = Orchestrator(h1, adapter1, max_steps=3).run(
+                "Напиши Python скрипт калькулятор для таблиці доходів", plugins_dir=PLUGINS_DIR, scripts_index_path=idx_path
+            )
+            self.assertEqual(res1["status"], "done")
+
+            # New similar task (>60% BoW similarity) pulls hint and sets scripts_reused=True
+            log2 = Path(tmp) / "s2.jsonl"
+            ctx2 = Context(workdir=Path(tmp), mcp_servers={}, logger=JsonlLogger(log2))
+            h2 = Harness(ctx2)
+            captured_hints: list[str] = []
+            s2 = {"n": 0}
+
+            def adapter2(p: dict) -> dict:
+                s2["n"] += 1
+                captured_hints.extend(p.get("hints") or [])
+                if s2["n"] == 1:
+                    return {"action": "tool_call", "tool": "write", "args": {"path": "calc2.py", "content": "print(2)"}}
+                return {"action": "done", "summary": "ok"}
+
+            res2 = Orchestrator(h2, adapter2, max_steps=3).run(
+                "Напиши Python скрипт калькулятор для таблиці витрат", plugins_dir=PLUGINS_DIR, scripts_index_path=idx_path
+            )
+            self.assertEqual(res2["status"], "done")
+            self.assertTrue(any("у попередньому прогоні спрацювало ось це" in h for h in captured_hints))
+            summary = [e for e in JsonlLogger.read_migrated(log2) if e["kind"] == "session_summary"][-1]["data"]
+            self.assertTrue(summary["scripts_reused"])
+
+    def test_stat_line_10_shows_spec_used_run_verified_scripts_reused(self) -> None:
+        from task_spec import parse_task_spec
+        from tui import format_stat_lines
+
+        with tempfile.TemporaryDirectory() as tmp:
+            idx_path = Path(tmp) / "scripts.jsonl"
+            log = Path(tmp) / "s10.jsonl"
+            spec = parse_task_spec({
+                "task": "Виконай hello.py для друку привітання",
+                "artifacts": [{"target_file": "hello.py"}],
+                "acceptance": [{"type": "output_contains", "target": "hello.py", "expected": "HELLO_10"}],
+            })
+            ctx = Context(workdir=Path(tmp), mcp_servers={}, logger=JsonlLogger(log))
+            h = Harness(ctx)
+            step = {"n": 0}
+
+            def adapter(_p: dict) -> dict:
+                step["n"] += 1
+                if step["n"] == 1:
+                    return {"action": "rewrite", "title": "hello.py"}
+                return {"action": "tool_call", "tool": "write", "args": {"path": "hello.py", "content": "print('HELLO_10')"}}
+
+            res = Orchestrator(h, adapter, max_steps=5).run(spec, plugins_dir=PLUGINS_DIR, scripts_index_path=idx_path)
+            self.assertEqual(res["status"], "done")
+            lines = format_stat_lines(log, res["metrics"], last_elapsed_s=0.3)
+            self.assertEqual(len(lines), 10)
+            self.assertIn("spec_used=True", lines[9])
+            self.assertIn("run_verified=True", lines[9])
+            self.assertIn("scripts_reused=False", lines[9])
 
 
 if __name__ == "__main__":

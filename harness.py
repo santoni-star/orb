@@ -9,13 +9,15 @@ Implements:
 
 from __future__ import annotations
 
-from collections import deque
+from collections import Counter, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import functools
+import hashlib
 import importlib.util
 import inspect
 import json
+import math
 from pathlib import Path
 import re
 import time
@@ -31,6 +33,7 @@ from errors import (
 )
 from locks import FileLockManager
 from plan_tree import PlanMigrator, PlanNode, VALID_STATUSES
+from task_spec import ArtifactType, TaskSpec, parse_task_spec
 
 
 LOG_VERSION = 1
@@ -614,6 +617,138 @@ def extract_node_files(text: str) -> list[str]:
     return files
 
 
+def build_plan_from_task_spec(spec: TaskSpec) -> PlanNode:
+    """Build a root PlanNode from a structured TaskSpec using ArtifactType and extract_node_files."""
+    default_artifact = spec.artifacts[0].target_file if spec.artifacts else ""
+    root_rules = [ArtifactType.rule_from_criterion(c, default_artifact) for c in spec.acceptance]
+
+    # Collect target files from spec.artifacts + any mentioned in task description
+    ordered_files: list[str] = []
+    artifact_by_file: dict[str, str] = {}
+    for art in spec.artifacts:
+        if art.target_file and art.target_file not in artifact_by_file:
+            ordered_files.append(art.target_file)
+            artifact_by_file[art.target_file] = art.description
+    for fn in extract_node_files(spec.task):
+        if fn not in artifact_by_file and spec.artifacts:
+            ordered_files.append(fn)
+            artifact_by_file[fn] = ""
+
+    children: list[PlanNode] = []
+    if ordered_files:
+        for idx, target_file in enumerate(ordered_files, 1):
+            # Bind acceptance criteria targeting this file (or all criteria when single artifact)
+            matched_rules = [
+                ArtifactType.rule_from_criterion(c, target_file)
+                for c in spec.acceptance
+                if (len(ordered_files) == 1)
+                or (c.target and target_file in c.target)
+                or (not ArtifactType.is_executable(target_file) and (c.target.startswith(("#", ".", "[")) or (not c.target and not c.type.startswith("output_"))))
+                or (ArtifactType.is_executable(target_file) and not c.target and c.type.startswith("output_"))
+            ]
+            desc = artifact_by_file.get(target_file) or f"Створити артефакт {target_file}. {spec.task}"
+            children.append(
+                PlanNode(
+                    id=f"art_{idx}",
+                    title=target_file,
+                    description=desc,
+                    target_file=target_file,
+                    validation_rules=matched_rules,
+                )
+            )
+
+    return PlanNode(
+        id="root",
+        title=spec.task,
+        description=spec.task,
+        status="in_progress",
+        children=children,
+        validation_rules=root_rules,
+    )
+
+
+# --- Persistent scripts index (`scripts.jsonl`) with bag-of-words similarity ---
+
+MAX_PERSISTENT_SCRIPTS = 100
+_BOW_TOKEN_RE = re.compile(r"[A-Za-zА-Яа-яІіЇїЄєҐґ0-9_]+")
+
+
+def _bow_counts(text: str) -> Counter[str]:
+    return Counter(_BOW_TOKEN_RE.findall((text or "").lower()))
+
+
+def bow_similarity(text_a: str, text_b: str) -> float:
+    """Cosine similarity over bag-of-words token frequencies."""
+    ca = _bow_counts(text_a)
+    cb = _bow_counts(text_b)
+    if not ca or not cb:
+        return 0.0
+    common = set(ca) & set(cb)
+    dot = sum(ca[t] * cb[t] for t in common)
+    norm_a = math.sqrt(sum(v * v for v in ca.values()))
+    norm_b = math.sqrt(sum(v * v for v in cb.values()))
+    if norm_a == 0 or norm_b == 0:
+        return 0.0
+    return dot / (norm_a * norm_b)
+
+
+def load_scripts_index(index_path: str | Path) -> list[dict[str, Any]]:
+    path = Path(index_path)
+    if not path.exists():
+        return []
+    entries: list[dict[str, Any]] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            entries.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    return entries
+
+
+def find_similar_script(
+    task_text: str,
+    index_path: str | Path,
+    min_similarity: float = 0.60,
+) -> tuple[dict[str, Any] | None, float]:
+    best_entry: dict[str, Any] | None = None
+    best_sim = 0.0
+    for entry in load_scripts_index(index_path):
+        sim = bow_similarity(task_text, str(entry.get("task", "")))
+        if sim > min_similarity and sim > best_sim:
+            best_sim = sim
+            best_entry = entry
+    return best_entry, round(best_sim, 3)
+
+
+def save_successful_script(
+    index_path: str | Path,
+    task_text: str,
+    files: list[str],
+    max_entries: int = MAX_PERSISTENT_SCRIPTS,
+) -> dict[str, Any]:
+    path = Path(index_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    task_hash = hashlib.sha256(task_text.strip().encode("utf-8")).hexdigest()[:16]
+    record = {
+        "task_hash": task_hash,
+        "task": task_text,
+        "files": list(dict.fromkeys(files)),
+        "ts": datetime.now(timezone.utc).isoformat(),
+    }
+    entries = load_scripts_index(path)
+    entries.append(record)
+    if len(entries) > max_entries:
+        entries = entries[-max_entries:]
+    path.write_text(
+        "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in entries),
+        encoding="utf-8",
+    )
+    return record
+
+
 class Orchestrator:
     """Stage 5: Runs the model-tool-validator loop until green, stall, circuit-break, or budget exhaustion."""
 
@@ -693,7 +828,7 @@ class Orchestrator:
 
     def run(
         self,
-        task: str,
+        task: str | Path | TaskSpec,
         plugins_dir: str | Path = "plugins",
         plugins: list[Plugin] | None = None,
         validate_path: str | None = None,
@@ -704,8 +839,48 @@ class Orchestrator:
         review_rules: bool = False,
         max_node_retries: int = 3,
         min_tree_depth: int | None = None,
+        confirm_tree_before_write: bool = False,
+        scripts_index_path: str | Path | None = None,
     ) -> dict[str, Any]:
         ctx = self.harness.ctx
+        parsed_spec: TaskSpec | None = None
+        if isinstance(task, (TaskSpec, Path)):
+            parsed_spec = parse_task_spec(task)
+        elif isinstance(task, str):
+            stripped = task.strip()
+            if (
+                not stripped
+                or stripped.endswith((".yaml", ".yml", ".json"))
+                or stripped.startswith("{")
+                or ("\n" in stripped and re.search(r"(?m)^\s*(?:task|artifacts|acceptance)\s*:", stripped))
+            ):
+                parsed_spec = parse_task_spec(task)
+            else:
+                parsed_spec = TaskSpec.from_string(task)
+        else:
+            parsed_spec = parse_task_spec(task)
+
+        parsed_spec.validate()
+        task_text = parsed_spec.task
+        spec_used = bool(parsed_spec.spec_used)
+        run_verified = False
+        scripts_reused = False
+        touched_artifacts: list[str] = []
+
+        if spec_used and plan_root is None:
+            if parsed_spec.artifacts:
+                plan_root = build_plan_from_task_spec(parsed_spec)
+            else:
+                # Fallback when `artifacts` is empty: same single-root behavior as plain prompt string
+                plan_root = PlanNode(
+                    id="root",
+                    title=task_text,
+                    description=task_text,
+                    status="in_progress",
+                    validation_rules=[ArtifactType.rule_from_criterion(c) for c in parsed_spec.acceptance],
+                )
+            self._log_plan_event(ctx, "create_root", f"Корінь плану (spec): {task_text}", node=plan_root.to_dict())
+
         status = "running"
         steps = 0
         report = ""
@@ -714,6 +889,10 @@ class Orchestrator:
         enforce_deep_tree = min_tree_depth if min_tree_depth is not None else 0
         max_tree_depth = plan_root.tree_depth() if plan_root is not None else 0
         depth_blocker_msg = "дерево недостатньо глибоке, додай функції всередині модулів"
+        tree_confirm_required = bool(confirm_tree_before_write or spec_used)
+        tree_confirmed = not tree_confirm_required
+        tree_confirm_steps = 0
+        tree_confirm_msg = "підтверди або зміни дерево через rewrite_node, але файли не чіпай, поки структура не погоджена"
         reviewed_rule_nodes: set[str] = set()
         weak_rule_rejections: dict[str, int] = {}
         max_weak_rule_rejections = 2
@@ -932,12 +1111,31 @@ class Orchestrator:
                 )
 
         if use_plan and plan_root is None:
-            plan_root = PlanNode(id="root", title=task, description=task, status="in_progress")
-            self._log_plan_event(ctx, "create_root", f"Корінь плану: {task}", node=plan_root.to_dict())
+            plan_root = PlanNode(id="root", title=task_text, description=task_text, status="in_progress")
+            self._log_plan_event(ctx, "create_root", f"Корінь плану: {task_text}", node=plan_root.to_dict())
 
         run_t0 = time.monotonic()
         self.harness.load_plugins(plugins_dir=plugins_dir, plugins=plugins)
-        ctx.logger.log("task", "turn_start", "Хід відкрито", task)
+        ctx.logger.log("task", "turn_start", "Хід відкрито", task_text)
+
+        scripts_idx_file = Path(scripts_index_path) if scripts_index_path is not None else (ctx.workdir / "scripts.jsonl")
+        reused_entry, reused_sim = find_similar_script(task_text, scripts_idx_file, min_similarity=0.60)
+        if reused_entry is not None:
+            scripts_reused = True
+            reuse_hint = (
+                f"у попередньому прогоні спрацювало ось це ({reused_sim:.0%} схожості): "
+                + ", ".join(str(f) for f in (reused_entry.get("files") or []))
+            )
+            if reuse_hint not in ctx.hints:
+                ctx.hints.append(reuse_hint)
+            self._log_plan_event(
+                ctx,
+                "scripts_reused",
+                "Знайдено схожий успішний сценарій",
+                reuse_hint,
+                similarity=reused_sim,
+                files=list(reused_entry.get("files") or []),
+            )
 
         try:
             while status == "running":
@@ -970,6 +1168,7 @@ class Orchestrator:
                         ctx.run_subagent is not None
                         and not active_node.children
                         and active_node.id not in auto_subagent_nodes
+                        and tree_confirmed
                         and not _needs_deeper_tree()
                     ):
                         node_text = f"{active_node.title}\n{active_node.description}"
@@ -1131,6 +1330,16 @@ class Orchestrator:
                     else:
                         reviewed_rule_nodes.add(active_node.id)
 
+                if not tree_confirmed:
+                    if tree_confirm_steps >= 2:
+                        tree_confirmed = True
+                        ctx.hints[:] = [h for h in ctx.hints if tree_confirm_msg not in h]
+                    else:
+                        if tree_confirm_msg not in ctx.hints:
+                            ctx.hints.append(tree_confirm_msg)
+                        if not report:
+                            report = tree_confirm_msg
+
                 if _needs_deeper_tree():
                     if depth_blocker_msg not in ctx.hints:
                         ctx.hints.append(depth_blocker_msg)
@@ -1138,7 +1347,7 @@ class Orchestrator:
                         report = f"TreeDepthError: {depth_blocker_msg}"
 
                 payload = self._build_context(
-                    task, report, steps, plan_root=plan_root, active_node=active_node, pending_fixes=pending_fixes
+                    task_text, report, steps, plan_root=plan_root, active_node=active_node, pending_fixes=pending_fixes
                 )
                 chars = self.token_counter.count(payload)
                 ctx.logger.log(
@@ -1261,9 +1470,15 @@ class Orchestrator:
                         active_node.validation_rules = [ValidationRule.from_dict(r).to_dict() for r in decision["validation_rules"]]
                     if force_rewrite_node == active_node.id:
                         force_rewrite_node = None
+                    tree_confirmed = True
                     auto_subagent_nodes.discard(active_node.id)
                     node_steps[active_node.id] = 0
-                    ctx.hints[:] = [h for h in ctx.hints if "WeakValidationRulesError" not in h and "Ліміт відхилень правил" not in h]
+                    ctx.hints[:] = [
+                        h for h in ctx.hints
+                        if "WeakValidationRulesError" not in h
+                        and "Ліміт відхилень правил" not in h
+                        and tree_confirm_msg not in h
+                    ]
                     report = f"Вузол {active_node.id} переписано. Тепер виконуй його інструментами."
                     active_node.set_status("in_progress")
                     self._log_plan_event(
@@ -1359,6 +1574,25 @@ class Orchestrator:
                 tool_name = decision["tool"]
                 tool_args = decision.get("args", {})
                 ctx.logger.log("task", "tool_call", tool_name, json.dumps(tool_args, ensure_ascii=False))
+
+                # Stage 3 gate: block write/edit until tree confirmed via rewrite_node or 2-step timeout
+                if not tree_confirmed and tool_name in ("write", "edit"):
+                    tree_confirm_steps += 1
+                    if tree_confirm_steps >= 2:
+                        tree_confirmed = True
+                        ctx.hints[:] = [h for h in ctx.hints if tree_confirm_msg not in h]
+                    err_msg = f"TreeUnconfirmedError: {tree_confirm_msg}"
+                    ctx.metrics.inc("tool_errors")
+                    report = err_msg
+                    ctx.logger.log(
+                        "task",
+                        "tool_error",
+                        tool_name,
+                        err_msg,
+                        data={"error_type": "TreeUnconfirmedError", "step": tree_confirm_steps},
+                    )
+                    ctx.history.append({"step": steps, "tool": tool_name, "ok": False, "report": err_msg})
+                    continue
 
                 # Hard gate: while a node is blocked by weak_rules, force rewrite_node before any tool_call
                 if force_rewrite_node is not None and active_node is not None and active_node.id == force_rewrite_node:
@@ -1502,6 +1736,10 @@ class Orchestrator:
                 step_ok = bool(outcome["ok"])
                 if outcome["ok"]:
                     report = str(outcome["result"])
+                    if tool_name in ("write", "edit") and tool_args.get("path"):
+                        p_touched = str(tool_args["path"])
+                        if p_touched not in touched_artifacts:
+                            touched_artifacts.append(p_touched)
                     self.circuit_breaker.record_success(tool_name)
                     for res_ev in resolved_admitted:
                         ctx.metrics.inc("resolved_by_edit")
@@ -1525,18 +1763,81 @@ class Orchestrator:
                     "report": report,
                 })
 
-                # Run dynamic validation_rules (if active node has them) or HTML validator
+                # Run dynamic validation_rules / executable run_command / HTML validator
                 node_rules = active_node.validation_rules if (active_node is not None and active_node.validation_rules) else None
-                target_to_check = validate_path or (
-                    tool_args.get("path") if tool_name in ("write", "edit") else None
+                target_to_check = (
+                    (tool_args.get("path") if tool_name in ("write", "edit") else None)
+                    or validate_path
+                    or (active_node.target_file if (active_node is not None and active_node.target_file) else None)
                 )
                 is_html = bool(target_to_check and str(target_to_check).lower().endswith((".html", ".htm")))
+                is_exec = bool(target_to_check and ArtifactType.is_executable(target_to_check))
+                exec_rules = [r for r in (node_rules or []) if r.get("type") in ("output_contains", "output_equals")]
+                static_rules = [r for r in (node_rules or []) if r.get("type") not in ("output_contains", "output_equals")]
+                exec_checked = False
+
+                # Stage 4: execute runnable files (.py, .js, .sh) after write/edit via run_command plugin
+                if (
+                    target_to_check
+                    and tool_name in ("write", "edit")
+                    and outcome["ok"]
+                    and is_exec
+                    and "run_command" in ctx.services
+                    and ctx.resolve_path(target_to_check).exists()
+                ):
+                    rc_wrapped = safe_execute(tag="task", logger_getter=lambda *a, **kw: ctx.logger)(
+                        ctx.services["run_command"]
+                    )
+                    rc_res = rc_wrapped(path=target_to_check, rules=exec_rules, timeout=30)
+                    exec_checked = True
+                    if rc_res["ok"]:
+                        rc_details = rc_res["result"]
+                        if rc_details.get("executed"):
+                            run_verified = True
+                            ctx.metrics.inc("run_verified")
+                        report = rc_details["summary"]
+                        step_ok = step_ok and bool(rc_details["ok"])
+                        if rc_details["ok"]:
+                            ctx.metrics.inc("checks_passed")
+                            pending_fixes.clear()
+                            admitted.clear()
+                            ctx.metrics.counters["admitted_rules"] = 0
+                        else:
+                            ctx.metrics.inc("checks_failed")
+                            pending_fixes = list(rc_details.get("failed_rules") or [])
+                            admitted.admit(pending_fixes, step=steps)
+                            ctx.metrics.counters["admitted_rules"] = len(admitted.active_rules)
+                        for idx_r, r_item in enumerate(rc_details.get("details") or []):
+                            ctx.metrics.inc("rules_generated")
+                            if r_item["ok"]:
+                                ctx.metrics.inc("rules_passed")
+                            ctx.logger.log(
+                                "task",
+                                "validation_rule_event",
+                                r_item["name"],
+                                r_item["detail"],
+                                data={"rule": {"type": r_item["name"], "target": target_to_check}, "passed": bool(r_item["ok"]), "detail": r_item["detail"]},
+                            )
+                        ctx.logger.log(
+                            "task",
+                            "check",
+                            "Перевірка виконання: так" if rc_details["ok"] else "Перевірка виконання: ні",
+                            report,
+                        )
+                    else:
+                        report = rc_res["error"]
+                        step_ok = False
+                        ctx.metrics.inc("checks_failed")
+
+                node_rules = static_rules if (is_exec and node_rules is not None) else node_rules
+                if is_exec and not static_rules:
+                    node_rules = None
                 should_check = bool(
                     target_to_check
                     and tool_name != "read"
                     and "check" in ctx.services
                     and ctx.resolve_path(target_to_check).exists()
-                    and (node_rules is not None or review_rules or is_html)
+                    and (node_rules is not None or (review_rules and not is_exec) or is_html)
                 )
                 if should_check:
                     # Second pass: verify rules aren't a stub/empty before first validator run
@@ -1647,7 +1948,7 @@ class Orchestrator:
                     ):
                         # Preparatory step (e.g. bash curl) succeeded, but required final artifact does not exist yet.
                         continue
-                    if step_ok and active_node.validation_rules and not should_check:
+                    if step_ok and active_node.validation_rules and not should_check and not exec_checked:
                         # Node defines validation_rules that have not been checked against a file yet.
                         continue
                     if step_ok:
@@ -1676,7 +1977,20 @@ class Orchestrator:
             elapsed_run = round(time.monotonic() - run_t0, 3)
             final_depth = max(max_tree_depth, plan_root.tree_depth() if plan_root is not None else 0)
             ctx.metrics.counters["tree_depth"] = final_depth
+            ctx.metrics.counters["spec_used"] = int(spec_used)
+            ctx.metrics.counters["run_verified"] = int(run_verified)
+            ctx.metrics.counters["scripts_reused"] = int(scripts_reused)
             snap = ctx.metrics.snapshot()
+            has_failed_rules = (
+                int(snap.get("checks_failed", 0)) > 0
+                or any(
+                    e.get("kind") == "validation_rule_event" and (e.get("data") or {}).get("passed") is False
+                    for e in ctx.logger.events
+                )
+            )
+            if status == "done" and not has_failed_rules and touched_artifacts:
+                save_successful_script(scripts_idx_file, task_text, touched_artifacts, max_entries=MAX_PERSISTENT_SCRIPTS)
+
             parent_toks = int(snap.get("prompt_tokens", 0)) + int(snap.get("completion_tokens", 0))
             sub_toks = int(snap.get("subagent_tokens", 0))
             summary_data = {
@@ -1695,6 +2009,9 @@ class Orchestrator:
                     "file" if snap.get("subagent_calls_file", 0) else ("step" if snap.get("subagent_calls_step", 0) else "none")
                 ),
                 "tree_depth": final_depth,
+                "spec_used": spec_used,
+                "run_verified": run_verified,
+                "scripts_reused": scripts_reused,
                 "nodes_skipped": int(snap.get("nodes_skipped", 0)),
                 "stalls": int(snap.get("stalls", 0)),
                 "breaker": int(snap.get("circuit_open", 0)),
@@ -1747,6 +2064,9 @@ def aggregate_session_summaries(log_path_or_events: str | Path | list[dict[str, 
         "subagent_calls_step": 0,
         "threshold_source": "none",
         "tree_depth": 0,
+        "spec_used": False,
+        "run_verified": False,
+        "scripts_reused": False,
         "nodes_skipped": 0,
         "stalls": 0,
         "breaker": 0,
@@ -1780,6 +2100,9 @@ def aggregate_session_summaries(log_path_or_events: str | Path | list[dict[str, 
             agg["threshold_source"] = tsrc
         if "tree_depth" in data:
             tree_depths.append(float(data.get("tree_depth", 0) or 0))
+        agg["spec_used"] = agg["spec_used"] or bool(data.get("spec_used", False))
+        agg["run_verified"] = agg["run_verified"] or bool(data.get("run_verified", False))
+        agg["scripts_reused"] = agg["scripts_reused"] or bool(data.get("scripts_reused", False))
         agg["nodes_skipped"] += int(data.get("nodes_skipped", 0) or 0)
         agg["stalls"] += int(data.get("stalls", 0) or 0)
         agg["breaker"] += int(data.get("breaker", 0) or 0)

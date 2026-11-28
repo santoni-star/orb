@@ -8,6 +8,7 @@ import tempfile
 
 from adapter import AutoDemoAdapter, OpenAICompatibleAdapter, ProviderConfig
 from harness import Context, Harness, JsonlLogger, Orchestrator
+from task_spec import parse_task_spec
 from tui import print_events, run_tui
 from web_ui import CONFIG_PATH, PLUGINS_DIR, serve
 
@@ -36,6 +37,7 @@ def cmd_agents() -> None:
 
 
 def cmd_run(task: str, max_steps: int, allow: list[str], verbose: bool) -> None:
+    spec = parse_task_spec(task)
     cfg = ProviderConfig.load(CONFIG_PATH)
     with tempfile.TemporaryDirectory() as tmp:
         workdir = Path(tmp)
@@ -43,7 +45,7 @@ def cmd_run(task: str, max_steps: int, allow: list[str], verbose: bool) -> None:
         harness = Harness(ctx=ctx)
         adapter = OpenAICompatibleAdapter(cfg) if cfg.api_key else AutoDemoAdapter()
         orch = Orchestrator(harness, adapter, max_steps=max_steps)
-        res = orch.run(task, plugins_dir=PLUGINS_DIR)
+        res = orch.run(spec, plugins_dir=PLUGINS_DIR)
         print_events(res, verbose=verbose)
 
 

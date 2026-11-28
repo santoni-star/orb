@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 VALID_STATUSES = ("pending", "in_progress", "done", "failed", "skipped")
-VALID_RULE_TYPES = ("exists", "contains", "equals", "click_equals")
+VALID_RULE_TYPES = ("exists", "contains", "equals", "click_equals", "output_contains", "output_equals")
 
 
 @dataclass
@@ -18,13 +18,17 @@ class ValidationRule:
     type: str
     target: str
     expected: Any = ""
+    profile: str = ""
 
     def __post_init__(self) -> None:
         if self.type not in VALID_RULE_TYPES:
             raise ValueError(f"Invalid rule type: {self.type!r}. Expected one of {VALID_RULE_TYPES}.")
 
     def to_dict(self) -> dict[str, Any]:
-        return {"type": self.type, "target": self.target, "expected": self.expected}
+        d: dict[str, Any] = {"type": self.type, "target": self.target, "expected": self.expected}
+        if self.profile:
+            d["artifact_profile"] = self.profile
+        return d
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ValidationRule":
@@ -32,6 +36,7 @@ class ValidationRule:
             type=str(data["type"]),
             target=str(data["target"]),
             expected=data.get("expected", ""),
+            profile=str(data.get("artifact_profile") or data.get("profile") or ""),
         )
 
 
@@ -58,6 +63,7 @@ class PlanNode:
     children: list["PlanNode"] = field(default_factory=list)
     validation_rules: list[dict[str, Any]] = field(default_factory=list)
     signature: dict[str, Any] | None = None
+    target_file: str = ""
 
     def __post_init__(self) -> None:
         if self.status not in VALID_STATUSES:
@@ -137,6 +143,7 @@ class PlanNode:
                 "title": n.title,
                 "description": n.description,
                 "status": n.status,
+                **({"target_file": n.target_file} if n.target_file else {}),
                 **({"validation_rules": list(n.validation_rules)} if n.validation_rules else {}),
             }
             if n.signature is not None:
@@ -183,6 +190,8 @@ class PlanNode:
             "validation_rules": list(self.validation_rules),
             "children": [c.to_dict() for c in self.children],
         }
+        if self.target_file:
+            data["target_file"] = self.target_file
         if self.signature is not None:
             data["signature"] = dict(self.signature)
         return data
@@ -198,6 +207,7 @@ class PlanNode:
             children=children,
             validation_rules=list(data.get("validation_rules") or []),
             signature=data.get("signature"),
+            target_file=str(data.get("target_file", "")),
         )
 
 
