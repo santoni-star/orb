@@ -45,6 +45,6 @@
 - `run_demo` -> `adapter`, `harness`
 - `system_map` -> — (stdlib only)
 - `task_spec` -> — (stdlib only)
-- `tui` -> `adapter`, `harness`, `plugins.mcp`, `web_ui`
+- `tui` -> `adapter`, `harness`, `orb`, `plugins.mcp`, `web_ui`
 - `validators` -> — (stdlib only)
 - `web_ui` -> `adapter`, `harness`

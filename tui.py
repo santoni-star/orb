@@ -324,7 +324,29 @@ def format_stat_lines(
         f"14. Ліміт    : step_limit_initial={lim_init}, step_limit_final={lim_fin}, "
         f"step_limit_raised_count={lim_cnt}"
     )
-    return [line1, line2, line3, line4, line5, line6, line7, line8, line9, line10, line11, line12, line13, line14]
+    su_att = bool(agg.get("self_update_attempted") if agg.get("sessions") else metrics.get("self_update_attempted", 0))
+    su_ok = bool(agg.get("self_update_success") if agg.get("sessions") else metrics.get("self_update_success", 0))
+    su_sk = bool(agg.get("self_update_skipped") if agg.get("sessions") else metrics.get("self_update_skipped", 0))
+    ver_sha = str((agg.get("version_sha") if agg.get("sessions") else metrics.get("version_sha")) or "") or "—"
+    line15 = (
+        f"15. Версія   : self_update_attempted={su_att}, self_update_success={su_ok}, "
+        f"self_update_skipped={su_sk}, version_sha={ver_sha}"
+    )
+    return [line1, line2, line3, line4, line5, line6, line7, line8, line9, line10, line11, line12, line13, line14, line15]
+
+
+def format_self_update_line(update_info: dict | None) -> str:
+    """Format a single TUI status line describing the self_update result."""
+    if not update_info:
+        return "версія актуальна"
+    status = update_info.get("status")
+    old_sha = str(update_info.get("old_sha") or "")
+    new_sha = str(update_info.get("new_sha") or update_info.get("version_sha") or "")
+    if status == "updated" and old_sha and new_sha:
+        return f"ORB оновлено з {old_sha} на {new_sha}"
+    if status == "up_to_date":
+        return f"версія актуальна ({new_sha})" if new_sha else "версія актуальна"
+    return str(update_info.get("message") or "оновлення пропущено, локальні зміни")
 
 
 def _term_size() -> tuple[int, int]:
@@ -659,6 +681,9 @@ def run_tui() -> None:
     print("\033[2J\033[H", end="")
     _setup_scroll_region()
     print_header(cfg, mode, allow, max_steps, verbose)
+    from orb import self_update as _orb_self_update
+    su_info = _orb_self_update(Path(__file__).resolve().parent)
+    print(f"  {FG_CYAN}{format_self_update_line(su_info)}{RESET}")
 
     try:
         workdir = Path.cwd()
@@ -768,7 +793,7 @@ def run_tui() -> None:
 
                 render_user_message(line)
                 runner = (lambda _cmd: "Berlin: +7°C") if mode == "weather-ok" else None
-                ctx = Context(workdir=workdir, allowlist=allow, logger=JsonlLogger(log_path), command_runner=runner)
+                ctx = Context(workdir=workdir, allowlist=allow, logger=JsonlLogger(log_path), command_runner=runner, self_update=su_info)
                 harness = Harness(ctx=ctx)
 
                 if mode == "openai":

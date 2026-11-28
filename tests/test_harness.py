@@ -948,7 +948,7 @@ class TestStatAndSummaryStage4_5(unittest.TestCase):
                 "calc", plugins_dir=PLUGINS_DIR, validate_path="index.html", validate_profile="calculator"
             )
             lines = format_stat_lines(log, ctx.metrics.snapshot(), last_elapsed_s=1.2)
-            self.assertEqual(len(lines), 14)
+            self.assertEqual(len(lines), 15)
             self.assertIn("Задача", lines[0])
             self.assertIn("Субагенти", lines[1])
             self.assertIn("Плагіни", lines[2])
@@ -1252,7 +1252,7 @@ class TestSelfCorrectionStage(unittest.TestCase):
             self.assertGreaterEqual(agg["blind_writes"], 1)
             self.assertEqual(agg["node_analyses"], 1)
             stat = format_stat_lines(log, ctx.metrics.snapshot(), last_elapsed_s=0.5)
-            self.assertEqual(len(stat), 14)
+            self.assertEqual(len(stat), 15)
             self.assertIn("blind_writes=", stat[5])
             self.assertIn("node_analyses=1", stat[5])
 
@@ -1524,7 +1524,7 @@ class TestSubagentDelegationAndForcedRewrite(unittest.TestCase):
             ctx.metrics.inc("nodes_skipped", 1)
             h.teardown()
             lines = format_stat_lines(log, ctx.metrics.snapshot(), last_elapsed_s=1.0)
-            self.assertEqual(len(lines), 14)
+            self.assertEqual(len(lines), 15)
             self.assertIn("subagent_calls=2", lines[7])
             self.assertIn("skipped=1", lines[7])
 
@@ -2122,7 +2122,7 @@ acceptance:
             res = Orchestrator(h, adapter, max_steps=5).run(spec, plugins_dir=PLUGINS_DIR, scripts_index_path=idx_path)
             self.assertEqual(res["status"], "done")
             lines = format_stat_lines(log, res["metrics"], last_elapsed_s=0.3)
-            self.assertEqual(len(lines), 14)
+            self.assertEqual(len(lines), 15)
             self.assertIn("spec_used=True", lines[9])
             self.assertIn("run_verified=True", lines[9])
             self.assertIn("scripts_reused=False", lines[9])
@@ -2393,10 +2393,160 @@ class TestAdaptiveSteps(unittest.TestCase):
             res = Orchestrator(h, adapter, max_steps=1).run("s14", plugins_dir=PLUGINS_DIR, plan_root=root)
             self.assertEqual(res["status"], "done")
             lines = format_stat_lines(log, res["metrics"], last_elapsed_s=0.2)
-            self.assertEqual(len(lines), 14)
+            self.assertEqual(len(lines), 15)
             self.assertIn("step_limit_initial=1", lines[13])
             self.assertIn("step_limit_final=7", lines[13])
             self.assertIn("step_limit_raised_count=1", lines[13])
+
+
+class TestSelfUpdate(unittest.TestCase):
+    @staticmethod
+    def _git(args: list[str], cwd: Path) -> str:
+        import subprocess
+
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=True,
+        )
+        return proc.stdout.strip()
+
+    def _setup_remote_and_local(self, root: Path) -> tuple[Path, Path, Path]:
+        bare = root / "remote.git"
+        seed = root / "seed"
+        local = root / "local"
+        bare.mkdir()
+        self._git(["init", "--bare", "-b", "main"], bare)
+        self._git(["clone", str(bare), str(seed)], root)
+        self._git(["config", "user.email", "test@example.com"], seed)
+        self._git(["config", "user.name", "Tester"], seed)
+        (seed / "shared.txt").write_text("base\n", encoding="utf-8")
+        (seed / "local.txt").write_text("init\n", encoding="utf-8")
+        (seed / "other.txt").write_text("other0\n", encoding="utf-8")
+        self._git(["add", "."], seed)
+        self._git(["commit", "-m", "initial"], seed)
+        self._git(["push", "-u", "origin", "main"], seed)
+
+        self._git(["clone", "-b", "main", str(bare), str(local)], root)
+        self._git(["config", "user.email", "test@example.com"], local)
+        self._git(["config", "user.name", "Tester"], local)
+        return bare, seed, local
+
+    def test_self_update_clean_repo_pulls_new_sha_and_logs(self) -> None:
+        from orb import self_update
+        from tui import format_self_update_line
+
+        with tempfile.TemporaryDirectory() as tmp:
+            _, seed, local = self._setup_remote_and_local(Path(tmp))
+            old_sha = self._git(["rev-parse", "--short=7", "HEAD"], local)
+
+            (seed / "other.txt").write_text("other1\n", encoding="utf-8")
+            self._git(["add", "other.txt"], seed)
+            self._git(["commit", "-m", "upstream update"], seed)
+            self._git(["push", "origin", "main"], seed)
+            expected_new = self._git(["rev-parse", "--short=7", "HEAD"], seed)
+
+            upd = self_update(local, remote="origin", branch="main")
+            self.assertTrue(upd["attempted"])
+            self.assertTrue(upd["success"])
+            self.assertFalse(upd["skipped"])
+            self.assertFalse(upd["up_to_date"])
+            self.assertEqual(upd["status"], "updated")
+            self.assertEqual(upd["old_sha"], old_sha)
+            self.assertEqual(upd["new_sha"], expected_new)
+            self.assertEqual(upd["version_sha"], expected_new)
+            self.assertIn(f"оновлено до {expected_new}", upd["message"])
+            tui_line = format_self_update_line(upd)
+            self.assertIn(f"ORB оновлено з {old_sha} на {expected_new}", tui_line)
+
+            # Second run when already on origin/main skips pull cleanly
+            upd2 = self_update(local, remote="origin", branch="main")
+            self.assertTrue(upd2["attempted"])
+            self.assertTrue(upd2["success"])
+            self.assertFalse(upd2["skipped"])
+            self.assertTrue(upd2["up_to_date"])
+            self.assertEqual(upd2["status"], "up_to_date")
+            self.assertIn("версія актуальна", upd2["message"])
+            self.assertIn("версія актуальна", format_self_update_line(upd2))
+
+    def test_self_update_stashes_and_restores_local_changes(self) -> None:
+        from orb import self_update
+
+        with tempfile.TemporaryDirectory() as tmp:
+            _, seed, local = self._setup_remote_and_local(Path(tmp))
+            old_sha = self._git(["rev-parse", "--short=7", "HEAD"], local)
+
+            (seed / "other.txt").write_text("upstream_other\n", encoding="utf-8")
+            self._git(["add", "other.txt"], seed)
+            self._git(["commit", "-m", "upstream other"], seed)
+            self._git(["push", "origin", "main"], seed)
+
+            (local / "local.txt").write_text("dirty_local_edit\n", encoding="utf-8")
+
+            upd = self_update(local, remote="origin", branch="main")
+            self.assertTrue(upd["attempted"])
+            self.assertTrue(upd["success"])
+            self.assertFalse(upd["skipped"])
+            self.assertNotEqual(upd["new_sha"], old_sha)
+            self.assertIn("оновлено до", upd["message"])
+            self.assertEqual((local / "local.txt").read_text(encoding="utf-8"), "dirty_local_edit\n")
+            self.assertEqual((local / "other.txt").read_text(encoding="utf-8"), "upstream_other\n")
+
+    def test_self_update_conflict_skips_cleanly_without_crashing(self) -> None:
+        from orb import self_update
+        from tui import format_stat_lines
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            _, seed, local = self._setup_remote_and_local(tmp_path)
+            old_sha = self._git(["rev-parse", "--short=7", "HEAD"], local)
+
+            (seed / "shared.txt").write_text("upstream_conflict_line\n", encoding="utf-8")
+            self._git(["add", "shared.txt"], seed)
+            self._git(["commit", "-m", "upstream shared"], seed)
+            self._git(["push", "origin", "main"], seed)
+
+            (local / "shared.txt").write_text("local_conflict_line\n", encoding="utf-8")
+
+            upd = self_update(local, remote="origin", branch="main")
+            self.assertTrue(upd["attempted"])
+            self.assertFalse(upd["success"])
+            self.assertTrue(upd["skipped"])
+            self.assertEqual(upd["status"], "skipped")
+            self.assertEqual(upd["old_sha"], old_sha)
+            self.assertEqual(upd["new_sha"], old_sha)
+            self.assertEqual(upd["version_sha"], old_sha)
+            self.assertIn("оновлення пропущено, локальні зміни", upd["message"])
+            self.assertEqual((local / "shared.txt").read_text(encoding="utf-8"), "local_conflict_line\n")
+
+            log = tmp_path / "su.jsonl"
+            ctx = Context(workdir=tmp_path, mcp_servers={}, logger=JsonlLogger(log), self_update=upd)
+            h = Harness(ctx)
+            res = Orchestrator(h, lambda _p: {"action": "done", "text": "ok"}, max_steps=2).run(
+                "su", plugins_dir=PLUGINS_DIR
+            )
+            self.assertEqual(res["status"], "done")
+            entries = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertTrue(any(e.get("kind") == "self_update_event" for e in entries))
+            summaries = [e for e in entries if e.get("kind") == "session_summary"]
+            self.assertEqual(len(summaries), 1)
+            s = summaries[0]["data"]
+            self.assertTrue(s["self_update_attempted"])
+            self.assertFalse(s["self_update_success"])
+            self.assertTrue(s["self_update_skipped"])
+            self.assertEqual(s["version_sha"], old_sha)
+
+            lines = format_stat_lines(log, res["metrics"], last_elapsed_s=0.1)
+            self.assertEqual(len(lines), 15)
+            self.assertIn("15. Версія", lines[14])
+            self.assertIn("self_update_attempted=True", lines[14])
+            self.assertIn("self_update_success=False", lines[14])
+            self.assertIn("self_update_skipped=True", lines[14])
+            self.assertIn(f"version_sha={old_sha}", lines[14])
 
 
 if __name__ == "__main__":

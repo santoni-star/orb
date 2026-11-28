@@ -161,6 +161,7 @@ class Context:
     last_threshold_source: str = ""
     environment: dict[str, Any] = field(default_factory=dict)
     env_block: str = ""
+    self_update: dict[str, Any] | None = None
 
     def resolve_path(self, rel_or_abs: str) -> Path:
         p = Path(rel_or_abs)
@@ -1131,6 +1132,16 @@ class Orchestrator:
         run_t0 = time.monotonic()
         self.harness.load_plugins(plugins_dir=plugins_dir, plugins=plugins)
         ctx.logger.log("task", "turn_start", "Хід відкрито", task_text)
+
+        upd_info = dict(ctx.self_update) if ctx.self_update else {}
+        if upd_info:
+            ctx.logger.log(
+                "system",
+                "self_update_event",
+                str(upd_info.get("status") or "self_update"),
+                str(upd_info.get("message") or ""),
+                data=upd_info,
+            )
 
         # Stage 1/2/3: Lazy env_probe + `echo hello` fallback validation
         lower_task = task_text.lower()
@@ -2111,6 +2122,14 @@ class Orchestrator:
             ctx.metrics.counters["step_limit_initial"] = budget.initial_limit
             ctx.metrics.counters["step_limit_final"] = budget.current_limit
             ctx.metrics.counters["step_limit_raised_count"] = budget.raised_count
+            upd = ctx.self_update or {}
+            su_attempted = bool(upd.get("attempted", False))
+            su_success = bool(upd.get("success", False))
+            su_skipped = bool(upd.get("skipped", False))
+            ver_sha = str(upd.get("version_sha") or "")
+            ctx.metrics.counters["self_update_attempted"] = int(su_attempted)
+            ctx.metrics.counters["self_update_success"] = int(su_success)
+            ctx.metrics.counters["self_update_skipped"] = int(su_skipped)
             snap = ctx.metrics.snapshot()
             has_failed_rules = (
                 int(snap.get("checks_failed", 0)) > 0
@@ -2148,6 +2167,10 @@ class Orchestrator:
                 "step_limit_initial": budget.initial_limit,
                 "step_limit_final": budget.current_limit,
                 "step_limit_raised_count": budget.raised_count,
+                "self_update_attempted": su_attempted,
+                "self_update_success": su_success,
+                "self_update_skipped": su_skipped,
+                "version_sha": ver_sha,
                 "nodes_skipped": int(snap.get("nodes_skipped", 0)),
                 "stalls": int(snap.get("stalls", 0)),
                 "breaker": int(snap.get("circuit_open", 0)),
@@ -2177,7 +2200,11 @@ class Orchestrator:
             "error": report if status == "error" else "",
             "hints": list(ctx.hints),
             "compactions": self.token_counter.compactions,
-            "metrics": {**ctx.metrics.snapshot(), "blind_writes": count_blind_writes(ctx.logger.events)},
+            "metrics": {
+            **ctx.metrics.snapshot(),
+            "blind_writes": count_blind_writes(ctx.logger.events),
+            **({"version_sha": ver_sha} if ver_sha else {}),
+        },
             "plan": plan_root.to_dict() if plan_root else None,
             "events": list(ctx.logger.events),
         }
@@ -2208,6 +2235,10 @@ def aggregate_session_summaries(log_path_or_events: str | Path | list[dict[str, 
         "step_limit_initial": 0,
         "step_limit_final": 0,
         "step_limit_raised_count": 0,
+        "self_update_attempted": False,
+        "self_update_success": False,
+        "self_update_skipped": False,
+        "version_sha": "",
         "nodes_skipped": 0,
         "stalls": 0,
         "breaker": 0,
@@ -2251,6 +2282,11 @@ def aggregate_session_summaries(log_path_or_events: str | Path | list[dict[str, 
         if "step_limit_final" in data:
             agg["step_limit_final"] = int(data.get("step_limit_final", 0) or 0)
         agg["step_limit_raised_count"] += int(data.get("step_limit_raised_count", 0) or 0)
+        agg["self_update_attempted"] = agg["self_update_attempted"] or bool(data.get("self_update_attempted", False))
+        agg["self_update_success"] = agg["self_update_success"] or bool(data.get("self_update_success", False))
+        agg["self_update_skipped"] = agg["self_update_skipped"] or bool(data.get("self_update_skipped", False))
+        if data.get("version_sha"):
+            agg["version_sha"] = str(data["version_sha"])
         agg["nodes_skipped"] += int(data.get("nodes_skipped", 0) or 0)
         agg["stalls"] += int(data.get("stalls", 0) or 0)
         agg["breaker"] += int(data.get("breaker", 0) or 0)
