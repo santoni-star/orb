@@ -8,6 +8,7 @@ import tempfile
 
 from adapter import AutoDemoAdapter, OpenAICompatibleAdapter, ProviderConfig
 from harness import Context, Harness, JsonlLogger, Orchestrator
+from system_map import generate_system_map
 from task_spec import parse_task_spec
 from tui import print_events, run_tui
 from web_ui import CONFIG_PATH, PLUGINS_DIR, serve
@@ -61,6 +62,7 @@ def main() -> None:
 
     sub.add_parser("agents", help="List loaded plugins and dependency order")
     sub.add_parser("status", help="Show ORB provider and harness status")
+    sub.add_parser("map", help="Regenerate system_map.md from AST and latest JSONL")
 
     web_p = sub.add_parser("web", help="Start ORB local web UI")
     web_p.add_argument("--host", default="127.0.0.1")
@@ -75,6 +77,9 @@ def main() -> None:
         cmd_agents()
     elif args.command == "status":
         cmd_status()
+    elif args.command == "map":
+        out = generate_system_map(Path(__file__).resolve().parent)
+        print(f"Generated {out}")
     elif args.command == "web":
         serve(host=args.host, port=args.port, open_browser=args.open)
     else:

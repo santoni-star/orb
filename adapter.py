@@ -113,15 +113,32 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
-            "name": "check",
-            "description": "Run structural and behavioral validators on an HTML file.",
+            "name": "run_command",
+            "description": "Execute a runnable artifact/command (set background=true for non-blocking start with pid).",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "path": {"type": "string"},
+                    "cmd": {"type": "string"},
+                    "background": {"type": "boolean", "default": False},
+                    "timeout": {"type": "integer", "default": 30},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "check",
+            "description": "Run structural, behavioral, or process_running validators.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "profile": {"type": "string"},
+                    "pid": {"type": "integer"},
                     "behavioral": {"type": "boolean", "description": "ONLY set true for calculator pages with #d and #keys"},
                 },
-                "required": ["path"],
             },
         },
     },
@@ -280,6 +297,8 @@ class OpenAICompatibleAdapter:
     def build_payload(self, ctx: dict[str, Any]) -> dict[str, Any]:
         if not self._messages:
             self.reset_turn(str(ctx.get("task", "")))
+            if ctx.get("env_block"):
+                self._messages[0]["content"] += "\n\n" + str(ctx["env_block"])
             if ctx.get("plan"):
                 self._messages[1]["content"] += "\n\n[План]\n" + json.dumps(ctx["plan"], ensure_ascii=False) + PLAN_INSTRUCTION
             elif ctx.get("expected_selectors"):

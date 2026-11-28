@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
+import os
 from pathlib import Path
 from typing import Any, Callable
 
@@ -425,8 +426,38 @@ class RuleValidator:
                     results.append(
                         CheckResult(False, label, f"Fail {rtype}({target}): очікувалось {exp_str!r}, отримано {actual!r}", failed_rule=fr)
                     )
+            elif rtype == "process_running":
+                p_res = check_process_running(target or expected)
+                results.append(p_res)
             else:
-                fr = FailedRule(rule=rule, expected=expected, actual="unknown_type", fix_instruction=f"Використай один із типів: exists, contains, equals, click_equals.")
+                fr = FailedRule(rule=rule, expected=expected, actual="unknown_type", fix_instruction=f"Використай один із типів: exists, contains, equals, click_equals, process_running.")
                 results.append(CheckResult(False, label, f"Fail {rtype}({target}): невідомий тип правила", failed_rule=fr))
 
         return all(r.ok for r in results), results
+
+
+def check_process_running(pid: int | str) -> CheckResult:
+    """Verify whether a background process PID is alive via os.kill(pid, 0)."""
+    try:
+        pid_int = int(str(pid).strip())
+        if pid_int <= 0:
+            raise ValueError("pid <= 0")
+        os.kill(pid_int, 0)
+        return CheckResult(True, f"process_running:{pid_int}", f"процес pid={pid_int} активний")
+    except PermissionError:
+        return CheckResult(True, f"process_running:{pid}", f"процес pid={pid} активний")
+    except (OSError, ValueError) as exc:
+        fr = FailedRule(
+            rule={"type": "process_running", "target": str(pid), "expected": "running"},
+            expected=f"живий процес pid={pid}",
+            actual=f"не знайдено ({exc})",
+            fix_instruction=f"Перезапусти фоновий процес (pid={pid} не активний) через run_command з background=true.",
+        )
+        return CheckResult(False, f"process_running:{pid}", f"процес pid={pid} не знайдено", failed_rule=fr)
+
+
+VALIDATOR_PROFILES: dict[str, Any] = {
+    "general": [check_non_empty, check_valid_html_structure],
+    "calculator": [check_digits_0_to_9, check_display_element],
+    "process_running": check_process_running,
+}

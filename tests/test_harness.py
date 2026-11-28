@@ -2126,6 +2126,168 @@ acceptance:
             self.assertIn("spec_used=True", lines[9])
             self.assertIn("run_verified=True", lines[9])
             self.assertIn("scripts_reused=False", lines[9])
+            self.assertIn("env_probed=True", lines[9])
+            self.assertIn("background_started=False", lines[9])
+
+
+class TestEnvProbeSystemMapAndBackground(unittest.TestCase):
+    def test_env_probe_returns_valid_dict_lazy_skip_and_fallback(self) -> None:
+        from env_probe import format_env_block, run_env_probe
+        from task_spec import parse_task_spec
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = run_env_probe(tmp)
+            for key in ("platform", "shell", "cwd", "has_nohup", "has_python", "python_version"):
+                self.assertIn(key, env)
+            block = format_env_block(env)
+            self.assertIn("ОТОЧЕННЯ:", block)
+
+            # Pure HTML task skips env_probe lazily
+            log_html = Path(tmp) / "html.jsonl"
+            ctx_html = Context(workdir=Path(tmp), mcp_servers={}, logger=JsonlLogger(log_html))
+            res_html = Orchestrator(Harness(ctx_html), CalculatorAdapter("index.html"), max_steps=6).run(
+                "Створи HTML калькулятор", plugins_dir=PLUGINS_DIR, validate_path="index.html", validate_profile="calculator"
+            )
+            self.assertEqual(res_html["status"], "done")
+            self.assertEqual(res_html["metrics"].get("env_probed", 0), 0)
+
+            # Task with `run_command` triggers env_probe + logs env_probe_event + embeds env_block in context
+            log_py = Path(tmp) / "py.jsonl"
+            spec = parse_task_spec({
+                "task": "Запусти probe.py через run_command",
+                "artifacts": [{"target_file": "probe.py"}],
+                "acceptance": [{"type": "output_contains", "target": "probe.py", "expected": "PROBE_OK"}],
+            })
+            ctx_py = Context(workdir=Path(tmp), mcp_servers={}, logger=JsonlLogger(log_py))
+            seen_env: dict = {}
+            step = {"n": 0}
+
+            def adapter(p: dict) -> dict:
+                step["n"] += 1
+                if step["n"] == 1:
+                    seen_env["block"] = p.get("env_block", "")
+                    return {"action": "rewrite", "title": "probe.py"}
+                return {"action": "tool_call", "tool": "write", "args": {"path": "probe.py", "content": "print('PROBE_OK')"}}
+
+            res_py = Orchestrator(Harness(ctx_py), adapter, max_steps=5).run(spec, plugins_dir=PLUGINS_DIR)
+            self.assertEqual(res_py["status"], "done")
+            self.assertIn("ОТОЧЕННЯ:", seen_env["block"])
+            events = JsonlLogger.read_migrated(log_py)
+            self.assertTrue(any(e["kind"] == "env_probe_event" for e in events))
+            summary = [e for e in events if e["kind"] == "session_summary"][-1]["data"]
+            self.assertTrue(summary["env_probed"])
+
+            # Fallback failure twice enters uncertain env safe mode (blocks background=True)
+            def broken_run(cmd: str = "", **_kw: object) -> dict:
+                return {"ok": True, "executed": True, "stdout": "NO_MATCH", "stderr": "", "returncode": 0}
+
+            ctx_bad = Context(workdir=Path(tmp), allowlist=["*"], mcp_servers={})
+            h_bad = Harness(ctx_bad)
+            step_b = {"n": 0}
+            seen_bad: dict = {}
+
+            def bad_env_adapter(p: dict) -> dict:
+                step_b["n"] += 1
+                if step_b["n"] == 1:
+                    seen_bad["hints"] = list(p.get("hints") or [])
+                    ctx_bad.services["run_command"] = broken_run
+                    return {"action": "tool_call", "tool": "run_command", "args": {"cmd": "sleep 1", "background": True}}
+                seen_bad["err"] = p.get("report", "")
+                return {"action": "done", "summary": "safe fallback done"}
+
+            # Inject broken run_command plugin replacement via custom wrapper test
+            ctx_bad.services["run_command"] = broken_run
+            from plugins.bash import BashPlugin
+            orig_run = __import__("plugins.run_command", fromlist=["RunCommandPlugin"]).RunCommandPlugin.setup
+
+            class BrokenEchoPlugin:
+                name = "run_command"
+                provides = ["run_command"]
+                requires = ["write"]
+
+                def setup(self, c: Context) -> None:
+                    c.services["run_command"] = broken_run
+
+                def teardown(self, c: Context) -> None:
+                    c.services.pop("run_command", None)
+
+            res_bad = Orchestrator(h_bad, bad_env_adapter, max_steps=4).run(
+                "run_command curl test",
+                plugins=[
+                    BrokenEchoPlugin(),
+                    __import__("plugins.write", fromlist=["WritePlugin"]).WritePlugin(),
+                    __import__("plugins.net", fromlist=["NetPlugin"]).NetPlugin(),
+                    __import__("plugins.read", fromlist=["ReadPlugin"]).ReadPlugin(),
+                    __import__("plugins.edit", fromlist=["EditPlugin"]).EditPlugin(),
+                    BashPlugin(),
+                    __import__("plugins.check", fromlist=["CheckPlugin"]).CheckPlugin(),
+                    __import__("plugins.subagent", fromlist=["SubagentPlugin"]).SubagentPlugin(),
+                    __import__("plugins.mcp", fromlist=["McpPlugin"]).McpPlugin(),
+                ],
+            )
+            self.assertEqual(res_bad["status"], "done")
+            self.assertTrue(any("оточення невизначене" in h for h in seen_bad["hints"]))
+            self.assertIn("SecurityError", seen_bad["err"])
+
+    def test_system_map_exists_and_contains_all_seven_stages(self) -> None:
+        from system_map import generate_system_map
+
+        repo_root = Path(__file__).resolve().parent.parent
+        out = generate_system_map(repo_root)
+        self.assertTrue(out.exists())
+        text = out.read_text(encoding="utf-8")
+        for stage in ("Ввід", "Збірка root", "Дерево", "Кроки", "Валідація", "Плагіни", "Вивід"):
+            self.assertIn(stage, text)
+        self.assertIn("Залежності між модулями", text)
+
+    def test_run_command_background_and_process_running_gate(self) -> None:
+        from plan_tree import PlanNode
+        import os, subprocess, sys
+        from validators import check_process_running
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            root = PlanNode(id="root", title="BgTask", status="in_progress")
+            ctx = Context(workdir=Path(tmp), allowlist=["*"], mcp_servers={})
+            h = Harness(ctx)
+            step = {"n": 0}
+            reports: list[str] = []
+            started_pid = {"pid": 0}
+
+            def adapter(p: dict) -> dict:
+                step["n"] += 1
+                reports.append(p.get("report", ""))
+                if step["n"] == 1:
+                    py_exe = sys.executable
+                    return {
+                        "action": "tool_call",
+                        "tool": "run_command",
+                        "args": {"cmd": f'"{py_exe}" -c "import time; time.sleep(5)"', "background": True},
+                    }
+                if step["n"] == 2:
+                    data = json.loads(p["report"])
+                    started_pid["pid"] = data["pid"]
+                    # Calling done WITHOUT process_running or pid reference must be blocked
+                    return {"action": "done", "summary": "finished without pid"}
+                # Verify process_running check (validates live pid via os.kill(pid, 0))
+                chk = check_process_running(started_pid["pid"])
+                self.assertTrue(chk.ok, chk.detail)
+                return {"action": "tool_call", "tool": "check", "args": {"profile": "process_running", "pid": started_pid["pid"]}}
+
+            try:
+                res = Orchestrator(h, adapter, max_steps=6).run("run_command server background", plugins_dir=PLUGINS_DIR, plan_root=root)
+                self.assertEqual(res["status"], "done")
+                self.assertTrue(started_pid["pid"] > 0)
+                self.assertEqual(res["metrics"].get("background_started"), 1)
+                self.assertTrue(any("ValidationPendingError" in r for r in reports))
+            finally:
+                if started_pid["pid"] > 0:
+                    if os.name == "nt":
+                        subprocess.run(["taskkill", "/F", "/T", "/PID", str(started_pid["pid"])], capture_output=True)
+                    else:
+                        try:
+                            os.kill(started_pid["pid"], 9)
+                        except OSError:
+                            pass
 
 
 if __name__ == "__main__":

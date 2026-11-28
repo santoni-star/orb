@@ -34,6 +34,7 @@ from errors import (
 from locks import FileLockManager
 from plan_tree import PlanMigrator, PlanNode, VALID_STATUSES
 from task_spec import ArtifactType, TaskSpec, parse_task_spec
+from env_probe import format_env_block, run_env_probe
 
 
 LOG_VERSION = 1
@@ -157,6 +158,8 @@ class Context:
     rollback_on_teardown: bool = False
     command_runner: Callable[[str], str] | None = None
     last_threshold_source: str = ""
+    environment: dict[str, Any] = field(default_factory=dict)
+    env_block: str = ""
 
     def resolve_path(self, rel_or_abs: str) -> Path:
         p = Path(rel_or_abs)
@@ -795,6 +798,10 @@ class Orchestrator:
         }
         if pending_fixes:
             payload["потрібно виправити"] = list(pending_fixes)
+        if ctx.environment:
+            payload["environment"] = dict(ctx.environment)
+        if ctx.env_block:
+            payload["env_block"] = ctx.env_block
         if ctx.node_analyses:
             payload["parent_context"] = list(ctx.node_analyses)
         if plan_root is not None:
@@ -893,6 +900,10 @@ class Orchestrator:
         tree_confirmed = not tree_confirm_required
         tree_confirm_steps = 0
         tree_confirm_msg = "підтверди або зміни дерево через rewrite_node, але файли не чіпай, поки структура не погоджена"
+        env_probed = False
+        background_started = False
+        safe_mode_no_background = False
+        pending_bg_pids: dict[str, int] = {}
         reviewed_rule_nodes: set[str] = set()
         weak_rule_rejections: dict[str, int] = {}
         max_weak_rule_rejections = 2
@@ -1117,6 +1128,46 @@ class Orchestrator:
         run_t0 = time.monotonic()
         self.harness.load_plugins(plugins_dir=plugins_dir, plugins=plugins)
         ctx.logger.log("task", "turn_start", "Хід відкрито", task_text)
+
+        # Stage 1/2/3: Lazy env_probe + `echo hello` fallback validation
+        lower_task = task_text.lower()
+        has_exec_artifact = any(ArtifactType.is_executable(a.target_file) for a in parsed_spec.artifacts) if spec_used else False
+        needs_env_probe = bool(
+            ctx.allowlist
+            or has_exec_artifact
+            or any(kw in lower_task for kw in ("run_command", "bash", "curl", "nohup", "background", "http://", "https://"))
+        )
+        if needs_env_probe:
+            probe_data: dict[str, Any] = {}
+            probe_valid = False
+            for p_attempt in range(2):
+                probe_data = run_env_probe(ctx.workdir)
+                hello_ok = False
+                if "run_command" in ctx.services:
+                    try:
+                        hc = ctx.services["run_command"](cmd="echo hello", timeout=10)
+                        hello_ok = "hello" in str(hc.get("stdout", "")).lower()
+                    except Exception:
+                        hello_ok = False
+                if hello_ok:
+                    probe_valid = True
+                    break
+            probe_data["valid"] = probe_valid
+            ctx.environment = probe_data
+            ctx.env_block = format_env_block(probe_data)
+            env_probed = True
+            ctx.metrics.inc("env_probed")
+            if not probe_valid:
+                safe_mode_no_background = True
+                if "оточення невизначене" not in ctx.hints:
+                    ctx.hints.append("оточення невизначене — працюй у безпечному режимі без фонових команд")
+            ctx.logger.log(
+                "system",
+                "env_probe_event",
+                f"env_probe ({'valid' if probe_valid else 'uncertain'})",
+                ctx.env_block,
+                data={"environment": probe_data, "valid": probe_valid},
+            )
 
         scripts_idx_file = Path(scripts_index_path) if scripts_index_path is not None else (ctx.workdir / "scripts.jsonl")
         reused_entry, reused_sim = find_similar_script(task_text, scripts_idx_file, min_similarity=0.60)
@@ -1492,6 +1543,20 @@ class Orchestrator:
                     continue
 
                 if action == "done":
+                    if plan_root is not None and active_node is not None and active_node.id in pending_bg_pids:
+                        bg_pid = pending_bg_pids[active_node.id]
+                        done_summary = str(decision.get("summary") or "")
+                        explicit_pid = str(bg_pid) in done_summary or str(decision.get("pid") or "") == str(bg_pid)
+                        if not explicit_pid:
+                            err_msg = (
+                                f"ValidationPendingError: фоновий процес pid={bg_pid} запущено — "
+                                f"спочатку перевір process_running або оголоси done з явним посиланням на pid={bg_pid}."
+                            )
+                            report = err_msg
+                            ctx.logger.log("task", "tool_error", "done", err_msg, data={"error_type": "ValidationPendingError", "pid": bg_pid})
+                            ctx.history.append({"step": steps, "tool": "done", "ok": False, "report": err_msg})
+                            continue
+                        pending_bg_pids.pop(active_node.id, None)
                     if force_rewrite_node is not None and active_node is not None and active_node.id == force_rewrite_node:
                         err_msg = f"ValidationPendingError: викликай rewrite_node для {force_rewrite_node} з оновленими validation_rules"
                         report = err_msg
@@ -1725,6 +1790,15 @@ class Orchestrator:
                         )
                     continue
 
+                # Block background commands if env_probe fallback entered safe mode
+                if safe_mode_no_background and tool_name == "run_command" and bool(tool_args.get("background")):
+                    err_msg = "SecurityError: оточення невизначене — фонові команди (background=true) вимкнено в безпечному режимі."
+                    ctx.metrics.inc("tool_errors")
+                    report = err_msg
+                    ctx.logger.log("system", "tool_error", tool_name, err_msg, data={"error_type": "SafeModeError"})
+                    ctx.history.append({"step": steps, "tool": tool_name, "ok": False, "report": err_msg})
+                    continue
+
                 ctx.metrics.inc("tool_calls")
                 wrapped = safe_execute(tag="task", logger_getter=lambda *a, **kw: ctx.logger)(tool_fn)
                 t0 = time.monotonic()
@@ -1735,7 +1809,33 @@ class Orchestrator:
 
                 step_ok = bool(outcome["ok"])
                 if outcome["ok"]:
-                    report = str(outcome["result"])
+                    if tool_name == "run_command" and isinstance(outcome["result"], dict):
+                        rc_out = outcome["result"]
+                        report = json.dumps(rc_out, ensure_ascii=False)
+                        if rc_out.get("executed"):
+                            run_verified = True
+                            ctx.metrics.inc("run_verified")
+                        if rc_out.get("background") and rc_out.get("pid"):
+                            bg_pid = int(rc_out["pid"])
+                            background_started = True
+                            ctx.metrics.inc("background_started")
+                            if plan_root is not None and active_node is not None:
+                                pending_bg_pids[active_node.id] = bg_pid
+                            bg_hint = (
+                                f"Фоновий процес pid={bg_pid} запущено ({rc_out.get('command', '')}). "
+                                f"Перевір process_running(pid={bg_pid}) або заверши з явним посиланням на pid={bg_pid}."
+                            )
+                            if bg_hint not in ctx.hints:
+                                ctx.hints.append(bg_hint)
+                    elif tool_name == "check" and isinstance(outcome["result"], dict):
+                        chk_out = outcome["result"]
+                        report = json.dumps(chk_out, ensure_ascii=False)
+                        step_ok = step_ok and bool(chk_out.get("ok", True))
+                        if chk_out.get("ok") and plan_root is not None and active_node is not None and active_node.id in pending_bg_pids:
+                            if tool_args.get("profile") == "process_running" or str(tool_args.get("pid") or "") == str(pending_bg_pids[active_node.id]):
+                                pending_bg_pids.pop(active_node.id, None)
+                    else:
+                        report = str(outcome["result"])
                     if tool_name in ("write", "edit") and tool_args.get("path"):
                         p_touched = str(tool_args["path"])
                         if p_touched not in touched_artifacts:
@@ -1939,6 +2039,9 @@ class Orchestrator:
                     if tool_name == "read" and admitted.active_rules:
                         # Reading the failing file is a preparatory step; keep node active until edit + validation.
                         continue
+                    if active_node.id in pending_bg_pids:
+                        # Background process started: do NOT auto-mark node done until process_running or explicit pid in `done`.
+                        continue
                     if (
                         step_ok
                         and validate_path
@@ -1980,6 +2083,8 @@ class Orchestrator:
             ctx.metrics.counters["spec_used"] = int(spec_used)
             ctx.metrics.counters["run_verified"] = int(run_verified)
             ctx.metrics.counters["scripts_reused"] = int(scripts_reused)
+            ctx.metrics.counters["env_probed"] = int(env_probed)
+            ctx.metrics.counters["background_started"] = int(background_started)
             snap = ctx.metrics.snapshot()
             has_failed_rules = (
                 int(snap.get("checks_failed", 0)) > 0
@@ -2012,6 +2117,8 @@ class Orchestrator:
                 "spec_used": spec_used,
                 "run_verified": run_verified,
                 "scripts_reused": scripts_reused,
+                "env_probed": env_probed,
+                "background_started": background_started,
                 "nodes_skipped": int(snap.get("nodes_skipped", 0)),
                 "stalls": int(snap.get("stalls", 0)),
                 "breaker": int(snap.get("circuit_open", 0)),
@@ -2067,6 +2174,8 @@ def aggregate_session_summaries(log_path_or_events: str | Path | list[dict[str, 
         "spec_used": False,
         "run_verified": False,
         "scripts_reused": False,
+        "env_probed": False,
+        "background_started": False,
         "nodes_skipped": 0,
         "stalls": 0,
         "breaker": 0,
@@ -2103,6 +2212,8 @@ def aggregate_session_summaries(log_path_or_events: str | Path | list[dict[str, 
         agg["spec_used"] = agg["spec_used"] or bool(data.get("spec_used", False))
         agg["run_verified"] = agg["run_verified"] or bool(data.get("run_verified", False))
         agg["scripts_reused"] = agg["scripts_reused"] or bool(data.get("scripts_reused", False))
+        agg["env_probed"] = agg["env_probed"] or bool(data.get("env_probed", False))
+        agg["background_started"] = agg["background_started"] or bool(data.get("background_started", False))
         agg["nodes_skipped"] += int(data.get("nodes_skipped", 0) or 0)
         agg["stalls"] += int(data.get("stalls", 0) or 0)
         agg["breaker"] += int(data.get("breaker", 0) or 0)

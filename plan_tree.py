@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 VALID_STATUSES = ("pending", "in_progress", "done", "failed", "skipped")
-VALID_RULE_TYPES = ("exists", "contains", "equals", "click_equals", "output_contains", "output_equals")
+VALID_RULE_TYPES = ("exists", "contains", "equals", "click_equals", "output_contains", "output_equals", "process_running")
 
 
 @dataclass

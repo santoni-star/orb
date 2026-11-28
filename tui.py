@@ -304,7 +304,12 @@ def format_stat_lines(
     s_used = bool(agg.get("spec_used") if agg.get("sessions") else metrics.get("spec_used", 0))
     r_ver = bool(agg.get("run_verified") if agg.get("sessions") else metrics.get("run_verified", 0))
     sc_re = bool(agg.get("scripts_reused") if agg.get("sessions") else metrics.get("scripts_reused", 0))
-    line10 = f"10. Спека    : spec_used={s_used}, run_verified={r_ver}, scripts_reused={sc_re}"
+    e_pr = bool(agg.get("env_probed") if agg.get("sessions") else metrics.get("env_probed", 0))
+    bg_st = bool(agg.get("background_started") if agg.get("sessions") else metrics.get("background_started", 0))
+    line10 = (
+        f"10. Спека    : spec_used={s_used}, run_verified={r_ver}, "
+        f"scripts_reused={sc_re}, env_probed={e_pr}, background_started={bg_st}"
+    )
     return [line1, line2, line3, line4, line5, line6, line7, line8, line9, line10]
 
 
